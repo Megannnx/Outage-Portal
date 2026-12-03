@@ -29,6 +29,27 @@
       "when": 1794815993944,
       "tag": "0003_site_network",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1794940800000,
+      "tag": "0004_netxms_api",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795132800000,
+      "tag": "0005_shared_devices",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796342400000,
+      "tag": "0006_internal_sends",
+      "breakpoints": true
     }
   ]
 }

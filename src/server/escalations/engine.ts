@@ -177,4 +177,5 @@ export async function runRetention(db: DB) {
   await db.execute(sql`delete from sessions where expires_at < ${days(30)} or revoked_at < ${days(30)}`);
   await db.execute(sql`delete from jobs where status in ('done','cancelled') and completed_at < ${days(Number(process.env.RETENTION_JOB_DAYS ?? 30))}`);
   await db.execute(sql`update delivery_events set raw = null where at < ${days(raw)} and raw is not null`);
+  await db.execute(sql`delete from internal_sends where sent_at < ${days(90)}`);
 }

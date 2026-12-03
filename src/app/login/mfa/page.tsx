@@ -1,12 +1,13 @@
 "use client";
 import { useState } from "react";
 import { api } from "@/lib/client";
+import { safeNext } from "@/lib/safe-next";
 import { Button, ErrorNote, Field, inputCls } from "@/components/ui";
 export default function Mfa() {
   const [code, setCode] = useState(""); const [err, setErr] = useState<string | null>(null);
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setErr(null);
-    try { await api("/api/auth/mfa/verify", { body: { code } }); const n = new URLSearchParams(location.search).get("next"); location.href = n && n.startsWith("/") && !n.startsWith("//") ? n : "/"; }
+    try { await api("/api/auth/mfa/verify", { body: { code } }); location.href = safeNext(new URLSearchParams(location.search).get("next"), location.origin); }
     catch (e) { setErr((e as Error).message); }
   }
   return (

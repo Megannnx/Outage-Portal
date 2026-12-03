@@ -90,9 +90,16 @@ export async function readiness(db: DB): Promise<{ mode: string; ready: boolean;
   add({ key: "smtp", label: "Email (SMTP) configured — ISPs & internal", status: smtpAllErr ? "fail" : "ok", detail: smtpAllErr ?? smtpDetail, fix: "Set SMTP_HOST and SMTP_PORT, plus per network SMTP_FSN_USER / SMTP_FSN_PASSWORD / SMTP_FSN_FROM and SMTP_FMAS_USER / SMTP_FMAS_PASSWORD / SMTP_FMAS_FROM, in the hosting environment" });
   if (residentTransport() !== "pull")   add({ key: "client_api", label: "Residents' communications API configured", status: capiErr ? "fail" : "ok", detail: capiErr ?? "Configured", fix: "Set CLIENT_API_URL and CLIENT_API_TOKEN (see docs/INTEGRATIONS.md)" });
   const nx = (await db.execute(sql`select last_success_at from integration_health where key = 'monitoring:netxms'`)).rows[0] as { last_success_at: string | null } | undefined;
+  const nxApi = (await db.execute(sql`select last_success_at, consecutive_errors from integration_health where key = 'netxms:api'`)).rows[0] as { last_success_at: string | null; consecutive_errors: number } | undefined;
+  const apiFresh = !!nxApi?.last_success_at && Date.now() - new Date(nxApi.last_success_at).getTime() < 10 * 60_000 && !nxApi.consecutive_errors;
   const realEvents = await n(db, sql`select count(*) as n from monitoring_events where source = 'netxms' and raw->>'simulated' is null`);
-  add({ key: "netxms", label: "NetXMS is sending events", status: realEvents ? "ok" : "fail",
-    detail: realEvents ? `Last contact ${nx?.last_success_at ? new Date(nx.last_success_at).toISOString() : "—"}` : "No real NetXMS events received yet", fix: "docs/NETXMS_SETUP.md — token in Integration tokens below" });
+  add({ key: "netxms", label: "Portal is reading NetXMS alarms", status: apiFresh || realEvents ? "ok" : "fail",
+    detail: apiFresh ? `NetXMS API read OK at ${new Date(nxApi!.last_success_at!).toISOString().slice(0, 16).replace("T", " ")} UTC`
+      : realEvents ? `Last contact ${nx?.last_success_at ? new Date(nx.last_success_at).toISOString() : "—"}` : "The portal has not read NetXMS yet",
+    fix: "Set NETXMS_API_URL, NETXMS_API_USER and NETXMS_API_PASSWORD in .env, restart, then check Admin › NetXMS" });
+  add({ key: "netxms_report_recipients", label: "Daily Managed Networks port report recipients", status: settings.netxmsReportRecipients.length ? "ok" : "warn",
+    detail: settings.netxmsReportRecipients.length ? settings.netxmsReportRecipients.join(", ") : "Not decided yet — the 07:00 report is only shown in Admin › NetXMS",
+    fix: "Decide who receives the report (one list, or each client their own sites)" });
   const worker = (await db.execute(sql`select last_success_at from integration_health where key = 'worker'`)).rows[0] as { last_success_at: string } | undefined;
   const workerOk = !!worker && Date.now() - new Date(worker.last_success_at).getTime() < 3 * 60_000;
   add({ key: "scheduler", label: "Scheduler running", status: workerOk ? "ok" : "fail", detail: workerOk ? "Heartbeat within the last 3 minutes" : "No recent heartbeat", fix: "Check the worker / Supabase cron" });

@@ -8,6 +8,7 @@ import { runMigrations } from "../server/db/migrate";
 import { runDueJobs, withSweepLock } from "../server/scheduler/runner";
 import { runEscalationSweep, runHealthSweep } from "../server/escalations/engine";
 import { healthOk } from "../server/lib/alerts";
+import { runNetxmsSweep } from "../server/integrations/netxms/sweep";
 import { deliveryMode } from "../server/comms/adapters";
 
 const workerId = `${os.hostname()}:${process.pid}`;
@@ -25,7 +26,10 @@ async function main() {
       const n = await runDueJobs(db, workerId);
       if (Date.now() - lastSweep > SWEEP_MS) {
         lastSweep = Date.now();
-        await withSweepLock(db, async () => { await runEscalationSweep(db); await runHealthSweep(db); });
+        await withSweepLock(db, async () => {
+          await runEscalationSweep(db); await runHealthSweep(db);
+          try { await runNetxmsSweep(db); } catch (e) { console.error("[worker] NetXMS sweep error", e); }
+        });
         await healthOk(db, "worker", "Background worker", { workerId, deliveryMode: deliveryMode() });
       }
       if (n === 0) await new Promise((r) => setTimeout(r, POLL_MS));

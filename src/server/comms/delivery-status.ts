@@ -23,6 +23,9 @@ export async function applyDeliveryStatus(db: DB, u: StatusUpdate): Promise<bool
     await tx.insert(deliveryEvents).values({ deliveryId: d.id, status: u.status, at: now, detail: u.detail ?? "", raw: (u.raw ?? null) as any });
     // A late "deferred" never overrides a final outcome.
     if (u.status === "deferred" && ["delivered", "bounced", "failed"].includes(d.status)) return true;
+    // The same outcome reported again (a replayed or duplicate callback) is recorded but counted once,
+    // so a replayed "bounced" can never push an ISP contact over the invalid threshold.
+    if (u.status !== "deferred" && d.status === u.status) return true;
     await tx.update(communicationDeliveries).set({ status: u.status, error: u.status === "delivered" ? null : u.detail ?? u.status, updatedAt: now }).where(eq(communicationDeliveries.id, d.id));
 
     if (d.recipientId) {

@@ -16,7 +16,8 @@ import type { Tx } from "../db/client";
 import { jobs } from "../db/schema";
 import { clock, addMinutes } from "../lib/clock";
 
-export type JobKind = "validate_outage" | "verify_restoration" | "periodic_update" | "deliver_communication" | "internal_notify" | "smtp_test";
+export type JobKind = "validate_outage" | "verify_restoration" | "periodic_update" | "deliver_communication" | "internal_notify" | "smtp_test"
+  | "netxms_scan" | "netxms_port_report";
 
 export interface EnqueueInput {
   kind: JobKind;
@@ -66,21 +67,35 @@ export async function claimDue(db: Tx, workerId: string, limit = 20): Promise<Cl
   return (res.rows as unknown as ClaimedJob[]).sort((a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime() || a.id - b.id);
 }
 
-export async function completeJob(db: Tx, id: number) {
-  await db.update(jobs).set({ status: "done", completedAt: clock.now(), lockedBy: null, lockedUntil: null }).where(eq(jobs.id, id));
+/**
+ * Jobs in a claimed batch run one after another, so a job's lease is renewed right
+ * before it starts. Returns false when another worker has taken the job over (our
+ * lease ran out while earlier jobs in the batch were slow): the job must then be skipped.
+ */
+export async function renewLease(db: Tx, id: number, workerId: string): Promise<boolean> {
+  const r = await db.update(jobs).set({ lockedUntil: addMinutes(clock.now(), LEASE_MINUTES) })
+    .where(and(eq(jobs.id, id), eq(jobs.lockedBy, workerId), eq(jobs.status, "running"))).returning({ id: jobs.id });
+  return r.length > 0;
+}
+
+/** With workerId, only the worker that still holds the job can settle it. */
+const heldBy = (id: number, workerId?: string) => workerId ? and(eq(jobs.id, id), eq(jobs.lockedBy, workerId)) : eq(jobs.id, id);
+
+export async function completeJob(db: Tx, id: number, workerId?: string) {
+  await db.update(jobs).set({ status: "done", completedAt: clock.now(), lockedBy: null, lockedUntil: null }).where(heldBy(id, workerId));
 }
 
 /** Retry with exponential backoff, or move to the dead-letter state. */
-export async function failJob(db: Tx, job: ClaimedJob, err: unknown): Promise<"retry" | "dead"> {
+export async function failJob(db: Tx, job: ClaimedJob, err: unknown, workerId?: string): Promise<"retry" | "dead"> {
   const msg = err instanceof Error ? `${err.message}` : String(err);
   if (job.attempts >= job.max_attempts) {
-    await db.update(jobs).set({ status: "dead", lastError: msg.slice(0, 2000), completedAt: clock.now(), lockedBy: null, lockedUntil: null }).where(eq(jobs.id, job.id));
+    await db.update(jobs).set({ status: "dead", lastError: msg.slice(0, 2000), completedAt: clock.now(), lockedBy: null, lockedUntil: null }).where(heldBy(job.id, workerId));
     return "dead";
   }
   const backoffMin = Math.min(30, 2 ** (job.attempts - 1) * 0.5);
   await db.update(jobs).set({
     status: "pending", lastError: msg.slice(0, 2000), lockedBy: null, lockedUntil: null,
     runAt: addMinutes(clock.now(), backoffMin),
-  }).where(eq(jobs.id, job.id));
+  }).where(heldBy(job.id, workerId));
   return "retry";
 }

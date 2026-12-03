@@ -56,7 +56,12 @@ async function siteUpSince(tx: Tx, siteId: string): Promise<Date | null> {
   return ups.length ? new Date(Math.max(...ups)) : null;
 }
 
-async function matchIdentifier(tx: Tx, ev: NormalizedEvent) {
+/**
+ * Every active site this event belongs to. A device can serve several sites (one shared main
+ * router for neighbouring estates); each site uses its best-ranked identifier, and only sites
+ * matched at the best rank overall take part (an object-ID link beats a name match elsewhere).
+ */
+async function matchIdentifiers(tx: Tx, ev: NormalizedEvent) {
   const isInterface = ev.objectRef.includes("/");
   const cands = await tx.select().from(siteMonitoringIdentifiers).where(and(
     inArray(siteMonitoringIdentifiers.source, [ev.source, "any"]),
@@ -68,10 +73,15 @@ async function matchIdentifier(tx: Tx, ev: NormalizedEvent) {
     )));
   const rank = (m: string) => (m === "object_id" ? 4 : m === "ip" ? 3 : m === "name_exact" ? 2 : 1);
   cands.sort((a, b) => rank(b.matchType) - rank(a.matchType) || b.value.length - a.value.length);
-  const id = cands[0];
-  if (!id) return null;
-  const [site] = await tx.select().from(sites).where(eq(sites.id, id.siteId));
-  return site?.active ? { identifier: id, site } : null;
+  const bestPerSite = new Map<string, (typeof cands)[number]>();
+  for (const c of cands) if (!bestPerSite.has(c.siteId)) bestPerSite.set(c.siteId, c);
+  const ids = [...bestPerSite.values()];
+  if (!ids.length) return [];
+  const siteRows = await tx.select().from(sites).where(inArray(sites.id, ids.map((i) => i.siteId)));
+  const active = ids.map((identifier) => ({ identifier, site: siteRows.find((s) => s.id === identifier.siteId)! })).filter((m) => m.site?.active);
+  const top = Math.max(...active.map((m) => rank(m.identifier.matchType)), 0);
+  // Sorted by site id so concurrent transactions always take site locks in the same order.
+  return active.filter((m) => rank(m.identifier.matchType) === top).sort((a, b) => a.site.id.localeCompare(b.site.id));
 }
 
 async function setPhase(tx: Tx, inc: Incident, phase: Incident["phase"], patch: Partial<typeof incidents.$inferInsert>, reason: string, actorId: string | null = null) {
@@ -85,16 +95,20 @@ async function setPhase(tx: Tx, inc: Incident, phase: Incident["phase"], patch: 
 
 // ───────────────────────────── Event processing ─────────────────────────────
 
-export interface ProcessResult { result: "processed" | "duplicate" | "unmatched" | "stale" | "ignored"; eventId?: string; incidentId?: string; note?: string }
+export interface ProcessResult {
+  result: "processed" | "duplicate" | "unmatched" | "stale" | "ignored"; eventId?: string; incidentId?: string; note?: string;
+  /** Set when the device serves several sites: the outcome per site. */
+  sites?: (ProcessResult & { siteId: string })[];
+}
 
 export async function processEvent(db: DB, ev: NormalizedEvent): Promise<ProcessResult> {
   return db.transaction(async (tx) => {
     const s = await getSettings(tx);
     await healthOk(tx, `monitoring:${ev.source}`, ev.source === "netxms" ? "NetXMS events" : `${ev.source} events`, { lastEvent: `${ev.eventName} ${ev.objectName}`.trim() });
 
-    const insertEvent = async (processing: "processed" | "unmatched" | "ignored", siteId: string | null, identifierId: string | null, note = "") => {
+    const insertEvent = async (processing: "processed" | "unmatched" | "ignored", siteId: string | null, identifierId: string | null, note = "", dedupeKey = ev.dedupeKey) => {
       const [row] = await tx.insert(monitoringEvents).values({
-        source: ev.source, dedupeKey: ev.dedupeKey, kind: ev.kind, eventName: ev.eventName, objectRef: ev.objectRef, objectName: ev.objectName,
+        source: ev.source, dedupeKey, kind: ev.kind, eventName: ev.eventName, objectRef: ev.objectRef, objectName: ev.objectName,
         siteId, identifierId, occurredAt: ev.occurredAt, receivedAt: clock.now(), processing, note, raw: ev.raw as object,
       }).onConflictDoNothing({ target: monitoringEvents.dedupeKey }).returning({ id: monitoringEvents.id });
       return row?.id ?? null;
@@ -105,15 +119,23 @@ export async function processEvent(db: DB, ev: NormalizedEvent): Promise<Process
       return { result: id ? "ignored" : "duplicate", eventId: id ?? undefined };
     }
 
-    const match = await matchIdentifier(tx, ev);
-    if (!match) {
+    const matches = await matchIdentifiers(tx, ev);
+    if (!matches.length) {
       const id = await insertEvent("unmatched", null, null, "No site matches this monitoring object");
       if (id) await raiseAlert(tx, `unmatched:${ev.source}:${ev.objectRef || ev.objectName}`, "warning",
         `Monitoring object "${ev.objectName || ev.objectRef}" (${ev.source}) is not linked to any site — its events are being ignored`);
       return { result: id ? "unmatched" : "duplicate", eventId: id ?? undefined };
     }
-    const { identifier, site } = match;
-    const eventId = await insertEvent("processed", site.id, identifier.id);
+    if (matches.length === 1) return handleSite(matches[0], ev.dedupeKey);
+    // A shared device (one router serving several estates): every site gets its own event row,
+    // incident, messages and timeline, exactly as if the device were linked to it alone.
+    const results: (ProcessResult & { siteId: string })[] = [];
+    for (const m of matches) results.push({ ...(await handleSite(m, `${ev.dedupeKey}#${m.site.id}`)), siteId: m.site.id });
+    const main = results.find((r) => r.result !== "duplicate") ?? results[0];
+    return { ...main, note: `Device serves ${results.length} sites`, sites: results };
+
+    async function handleSite({ identifier, site }: (typeof matches)[number], dedupeKey: string): Promise<ProcessResult> {
+    const eventId = await insertEvent("processed", site.id, identifier.id, "", dedupeKey);
     if (!eventId) return { result: "duplicate" };
 
     await lockSite(tx, site.id);
@@ -208,6 +230,7 @@ export async function processEvent(db: DB, ev: NormalizedEvent): Promise<Process
     }
     await mark("processed", isDown ? "Site still down" : "Site up, no open incident", open?.id);
     return { result: "processed", eventId, incidentId: open?.id };
+    }
   });
 }
 
@@ -243,7 +266,10 @@ export async function runValidateOutage(db: DB, incidentId: string) {
     const [pre] = await tx.select().from(incidents).where(eq(incidents.id, incidentId));
     if (!pre) return;
     await lockSite(tx, pre.siteId);
-    const [inc] = await tx.select().from(incidents).where(eq(incidents.id, incidentId));
+    // Row lock: a cause confirmed by the Service Desk at this moment (confirmCause holds the
+    // same row lock) is either committed before we read it, so the first message uses the
+    // cause wording, or waits until we are active, so confirmCause sends the cause message.
+    const [inc] = await tx.select().from(incidents).where(eq(incidents.id, incidentId)).for("update");
     if (inc.phase !== "validating") return; // restored, or already validated by an earlier attempt
     if (!(await siteIsDown(tx, inc.siteId))) return; // the up event will settle it
     const now = clock.now();
