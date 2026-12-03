@@ -18,13 +18,14 @@ import {
 import { clock, addMinutes } from "../lib/clock";
 import { fmtCustomerTime, fmtDateTime, fmtDuration } from "../lib/time";
 import { raiseAlert, resolveAlert, healthError, healthOk } from "../lib/alerts";
-import { getSettings, type Settings } from "../domain/settings";
+import { getSettings, residentLockReason, type Settings } from "../domain/settings";
 import { fallbackChain, kindDef, REPAIR_STATUS_WORDING, type TechState } from "../domain/catalog";
 import { MissingValueError, render, toHtml, type Vars } from "./render";
 import { enqueue, cancelJobs } from "../scheduler/jobs";
 import { addTimeline } from "../incidents/timeline";
 import { getAdapter, DeliveryError } from "./adapters";
 import { heldForWave } from "../integrations/wave";
+import { findPrivateTerm, privateTerms, siteNamePhrases } from "./privacy";
 
 export type Purpose = "initial" | "cause" | "technical" | "periodic" | "restoration" | "final";
 const OUTAGE_PURPOSES: Purpose[] = ["initial", "cause", "technical", "periodic"];
@@ -161,6 +162,12 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
     audiences.push({ aud: "isp", siteIds: ids, extra: { affected_sites: names.join(", ") }, groupId: inc.groupId });
   }
 
+  // Last line of defence for provider privacy: the final rendered text is checked, not only
+  // the wording when it was saved (a provider or alias may have been added since, and
+  // values such as the support contact are filled in here).
+  const terms = await privateTerms(db);
+  const allowed = await siteNamePhrases(db);
+
   for (const a of audiences) {
     const vars = await buildVars(db, inc, site, settings, req.purpose, { ...a.extra, ...req.extraVars });
     const sel = await selectAndRender(db, req.requestedKind, a.aud, vars);
@@ -168,6 +175,13 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
       await raiseAlert(db, `template_missing:${req.requestedKind}:${a.aud}`, "critical",
         `No usable published template for "${req.requestedKind}" (${a.aud}). Tried: ${sel.tried.join("; ")}`, inc.id);
       await addTimeline(db, inc.id, "communication", `Could not send ${req.requestedKind} to ${a.aud === "isp" ? "ISPs" : "residents"}: no published template`, null, { tried: sel.tried });
+      continue;
+    }
+    const leaked = findPrivateTerm(`${sel.subject}\n${sel.body}`, terms, allowed);
+    if (leaked) {
+      await raiseAlert(db, `private_term:${inc.id}:${sel.kind}:${a.aud}`, "critical",
+        `"${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"} was blocked: the message would name a backhaul provider ("${leaked}"). Fix the template, cause or fault wording.`, inc.id);
+      await addTimeline(db, inc.id, "communication", `Blocked "${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"}: it would name a backhaul provider`, null, { templateVersionId: sel.version.id });
       continue;
     }
     const key = `${req.idempotencyBase}:${a.aud}`;
@@ -277,6 +291,24 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
       return null;
     }
     const now = clock.now();
+    // Resident safety lock, re-read at send time: if an administrator tightened it after this
+    // message was created, waiting deliveries (including retries) are held back, not sent.
+    if (c.audience === "resident") {
+      for (const d of ds) {
+        if (!["pending", "deferred"].includes(d.status)) continue;
+        const locked = residentLockReason(settings, d);
+        if (!locked) continue;
+        await tx.update(communicationDeliveries).set({ status: "suppressed", error: locked, updatedAt: now }).where(eq(communicationDeliveries.id, d.id));
+        d.status = "suppressed"; d.error = locked;
+      }
+      const stillOpen = ds.some((d) => ["pending", "deferred", "sending", "accepted", "delivered", "failed", "bounced"].includes(d.status));
+      if (!stillOpen) {
+        const reason = residentLockReason(settings, { channel: "client_api", address: "list:" }) ?? "Resident sending is locked";
+        await tx.update(communications).set({ status: "cancelled", cancelledReason: reason }).where(eq(communications.id, c.id));
+        await addTimeline(tx, inc.id, "communication", `Held back "${kindDef(c.kind).label}" to residents: ${reason}`, null, { communicationId: c.id });
+        return null;
+      }
+    }
     // Resident notices collected by Wave are not sent from here (see integrations/wave.ts).
     const due = ds.filter((d) => !heldForWave(d)).filter((d) => d.status === "pending" || d.status === "deferred" ||
       (d.status === "sending" && (!d.lastAttemptAt || now.getTime() - d.lastAttemptAt.getTime() > LEASE_MS)));

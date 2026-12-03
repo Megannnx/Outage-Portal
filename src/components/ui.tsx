@@ -58,14 +58,22 @@ export function Card({ title, actions, children, className, tone }: { title?: Re
 
 export function Modal({ open, onClose, title, children, footer, wide }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Callers pass onClose as an inline arrow, which is a new function on every render.
+  // Keep it in a ref so the effect below runs only when the modal opens/closes; if it
+  // re-ran on every keystroke it would move focus away from the field being typed in.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
-    ref.current?.querySelector<HTMLElement>("button, textarea, input, select")?.focus();
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    // Start in the first form field; fall back to a button (e.g. confirm-only dialogs).
+    const root = ref.current;
+    (root?.querySelector<HTMLElement>("input:not([type=hidden]):not([disabled]), textarea:not([disabled]), select:not([disabled])")
+      ?? root?.querySelector<HTMLElement>("footer button, button"))?.focus();
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") onCloseRef.current(); };
     window.addEventListener("keydown", k);
     return () => { window.removeEventListener("keydown", k); prev?.focus(); };
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-6" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>

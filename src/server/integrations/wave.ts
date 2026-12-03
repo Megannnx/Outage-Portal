@@ -21,6 +21,7 @@ import { raiseAlert, resolveAlert } from "../lib/alerts";
 import { addTimeline } from "../incidents/timeline";
 import { kindDef } from "../domain/catalog";
 import { deliveryMode } from "../comms/adapters";
+import { getSettings, residentLockReason } from "../domain/settings";
 import { smsText } from "../comms/adapters/client-api";
 
 export const LEASE_SECONDS = 300;
@@ -51,6 +52,7 @@ export async function claimNotices(db: DB, limit = 25) {
   if (residentTransport() !== "pull") throw badRequest("The portal is configured to push resident notices (CLIENT_API_URL is set); collection is disabled.");
   const now = clock.now();
   const leaseCutoff = new Date(now.getTime() - LEASE_SECONDS * 1000);
+  const settings = await getSettings(db);
   const out = await db.transaction(async (tx) => {
     const rows = await tx.execute(sql`
       select d.id from communication_deliveries d
@@ -70,6 +72,14 @@ export async function claimNotices(db: DB, limit = 25) {
       if (OUTAGE_PURPOSES.includes(c.purpose) && ["awaiting_rfo", "resolved", "interruption"].includes(inc.phase)) {
         await tx.update(communicationDeliveries).set({ status: "cancelled", error: "Incident restored before Wave collected it", updatedAt: now }).where(eq(communicationDeliveries.id, d.id));
         await finalize(tx, c.id);
+        continue;
+      }
+      // The resident lock is re-read at collection time: switching it back to off (or to
+      // test) stops notices that were queued while it was more open.
+      const locked = residentLockReason(settings, d);
+      if (locked) {
+        await tx.update(communicationDeliveries).set({ status: "suppressed", error: locked, updatedAt: now }).where(eq(communicationDeliveries.id, d.id));
+        await finalize(tx, c.id, locked);
         continue;
       }
       await tx.update(communicationDeliveries).set({ status: "sending", lastAttemptAt: now, attempts: sql`${communicationDeliveries.attempts} + 1`, updatedAt: now }).where(eq(communicationDeliveries.id, d.id));
@@ -133,7 +143,7 @@ export async function reportResult(db: DB, deliveryId: string, input: z.input<ty
 }
 
 /** Settle a communication once none of its deliveries is still waiting. */
-async function finalize(tx: Tx, communicationId: string) {
+async function finalize(tx: Tx, communicationId: string, cancelReason = "Link restored before Wave collected it") {
   const [c] = await tx.select().from(communications).where(eq(communications.id, communicationId)).for("update");
   if (!c) return;
   const ds = await tx.select().from(communicationDeliveries).where(eq(communicationDeliveries.communicationId, c.id));
@@ -143,9 +153,9 @@ async function finalize(tx: Tx, communicationId: string) {
   const status = ok + failed === 0 ? "cancelled" : failed === 0 ? "sent" : ok === 0 ? "failed" : "partially_failed";
   if (status === c.status) return;
   const now = clock.now();
-  await tx.update(communications).set({ status, sentAt: c.sentAt ?? (ok ? now : null), ...(status === "cancelled" ? { cancelledReason: "Link restored before Wave collected it" } : {}) }).where(eq(communications.id, c.id));
+  await tx.update(communications).set({ status, sentAt: c.sentAt ?? (ok ? now : null), ...(status === "cancelled" ? { cancelledReason: cancelReason } : {}) }).where(eq(communications.id, c.id));
   const label = `"${kindDef(c.kind).label}" to residents via Wave`;
-  await addTimeline(tx, c.incidentId, "delivery", status === "sent" ? `${label}: delivered` : status === "cancelled" ? `${label}: cancelled — link restored first` : `${label}: ${ok} ok, ${failed} failed`, null, { communicationId: c.id, status });
+  await addTimeline(tx, c.incidentId, "delivery", status === "sent" ? `${label}: delivered` : status === "cancelled" ? `${label}: cancelled — ${cancelReason}` : `${label}: ${ok} ok, ${failed} failed`, null, { communicationId: c.id, status });
   if (failed) await raiseAlert(tx, `delivery_failed:${c.id}`, ok ? "warning" : "critical", `${label} failed`, c.incidentId);
   else await resolveAlert(tx, `delivery_failed:${c.id}`);
   if (ok && c.purpose === "initial")
@@ -160,8 +170,17 @@ export async function listSitesForWave(db: DB) {
   }));
 }
 
-/** Current outages with the latest message residents were sent, for Wave's portal banner. */
+/**
+ * Current outages with the latest message residents were sent, for Wave's portal banner.
+ *
+ * The banner is shown to every resident of the estate, so it obeys the same locks as
+ * sending: nothing unless delivery is live AND resident sending is live, and only
+ * messages Wave actually collected for the estate list (never a test-account notice).
+ */
 export async function currentOutages(db: DB) {
+  if (deliveryMode() !== "live") return [];
+  const settings = await getSettings(db);
+  if (settings.residentDelivery !== "live") return [];
   const since = new Date(clock.now().getTime() - 24 * 3600_000);
   const rows = await db.execute(sql`
     select distinct on (i.id) i.reference, i.phase, i.outage_started_at, i.restored_at, s.code, s.name, s.network,
@@ -169,6 +188,8 @@ export async function currentOutages(db: DB) {
     from incidents i join sites s on s.id = i.site_id
     join communications c on c.incident_id = i.id and c.audience = 'resident' and c.status in ('sending','sent','partially_failed')
     where (i.phase in ('active','restoring') or (i.restored_at is not null and i.restored_at > ${since.toISOString()}))
+      and exists (select 1 from communication_deliveries d where d.communication_id = c.id
+        and d.channel = 'client_api' and d.address like 'list:%' and d.status in ('sending','accepted','delivered'))
     order by i.id, c.created_at desc`);
   return (rows.rows as any[]).map((r) => ({
     incident_reference: r.reference, estate: r.estate, site_code: r.code, site_name: r.name, network: r.network || null,

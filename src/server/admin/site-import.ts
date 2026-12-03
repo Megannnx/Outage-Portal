@@ -199,15 +199,15 @@ export async function importSitesWorkbook(db: DB, actor: Actor, file: Buffer, ap
       if (p.objectId) {
         await tx.delete(siteMonitoringIdentifiers).where(and(eq(siteMonitoringIdentifiers.siteId, siteId), eq(siteMonitoringIdentifiers.matchType, "object_id"), eq(siteMonitoringIdentifiers.critical, true)));
         await tx.insert(siteMonitoringIdentifiers).values({ siteId, source: "netxms", matchType: "object_id", value: p.objectId, critical: true, label: p.device ?? "" })
-          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { siteId, critical: true, label: p.device ?? "" } });
+          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.siteId, siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { critical: true, label: p.device ?? "" } });
       } else if (p.device) {
         await tx.insert(siteMonitoringIdentifiers).values({ siteId, source: "any", matchType: "name_exact", value: p.device, critical: true, label: "From spreadsheet" })
-          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { siteId, critical: true } });
+          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.siteId, siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { critical: true } });
       }
       if (p.ip) {
         await tx.delete(siteMonitoringIdentifiers).where(and(eq(siteMonitoringIdentifiers.siteId, siteId), eq(siteMonitoringIdentifiers.matchType, "ip")));
         await tx.insert(siteMonitoringIdentifiers).values({ siteId, source: "netxms", matchType: "ip", value: p.ip, critical: true, label: "Headend IP" })
-          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { siteId, critical: true } });
+          .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.siteId, siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { critical: true } });
       }
       if (p.ispNames) {
         const ids = [];

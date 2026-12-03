@@ -3,7 +3,7 @@
  * Every change is written to the hash-chained audit log with before/after values
  * (this is also the contact-update history for recipients).
  */
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DB } from "../db/client";
 import * as s from "../db/schema";
@@ -89,6 +89,10 @@ export const RESOURCES: Record<string, Resource> = {
       if (input.password) out.passwordHash = await hashPassword(input.password);
       else if (!existing) throw badRequest("Set an initial password (at least 12 characters)");
       if (input.resetMfa) { out.mfaEnabled = false; out.mfaSecretEnc = null; }
+      // A new password, a two-factor reset or deactivation signs the person out everywhere.
+      if (existing && (input.password || input.resetMfa || input.active === false)) {
+        await db.update(s.sessions).set({ revokedAt: new Date() }).where(and(eq(s.sessions.userId, existing.id), isNull(s.sessions.revokedAt)));
+      }
       if (existing?.role === "admin" && (input.role && input.role !== "admin" || input.active === false)) {
         const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(s.users).where(and(eq(s.users.role, "admin"), eq(s.users.active, true)));
         if (n <= 1) throw badRequest("You cannot remove the last active administrator");

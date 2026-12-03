@@ -3,13 +3,22 @@
  */
 import { sql } from "drizzle-orm";
 import type { DB } from "../db/client";
-import { claimDue, completeJob, failJob, type ClaimedJob } from "./jobs";
+import { claimDue, completeJob, failJob, renewLease, type ClaimedJob } from "./jobs";
 import { runValidateOutage, runVerifyRestoration, runPeriodicUpdate } from "../incidents/lifecycle";
 import { deliverCommunication } from "../comms/engine";
 import { runInternalNotify, type InternalMessage } from "../comms/internal";
 import { raiseAlert } from "../lib/alerts";
 import { sendSmtpTest } from "../comms/smtp-test";
 import { SYSTEM } from "../audit/audit";
+import { getNetxmsClient } from "../integrations/netxms/client";
+import { runNetxmsScan } from "../integrations/netxms/scan";
+import { runPortReport } from "../integrations/netxms/port-report";
+
+function requireNetxms() {
+  const c = getNetxmsClient();
+  if (!c) throw new Error("NetXMS API is not configured (set NETXMS_API_URL, NETXMS_API_USER and NETXMS_API_PASSWORD in .env)");
+  return c;
+}
 
 export async function executeJob(db: DB, job: ClaimedJob) {
   const p = job.payload as Record<string, string>;
@@ -21,6 +30,8 @@ export async function executeJob(db: DB, job: ClaimedJob) {
     case "internal_notify": return runInternalNotify(db, job.payload as unknown as InternalMessage);
     // Lets an operator (or support) trigger a test email straight from the database queue.
     case "smtp_test": { await sendSmtpTest(db, SYSTEM, { network: p.network ?? "", to: p.to }); return; }
+    case "netxms_scan": { await runNetxmsScan(db, requireNetxms()); return; }
+    case "netxms_port_report": { await runPortReport(db, requireNetxms(), p.reportId); return; }
     default: throw new Error(`Unknown job kind ${job.kind}`);
   }
 }
@@ -28,11 +39,12 @@ export async function executeJob(db: DB, job: ClaimedJob) {
 export async function runDueJobs(db: DB, workerId: string, batch = 20): Promise<number> {
   const claimed = await claimDue(db, workerId, batch);
   for (const job of claimed) {
+    if (!(await renewLease(db, job.id, workerId))) continue; // taken over by another worker
     try {
       await executeJob(db, job);
-      await completeJob(db, job.id);
+      await completeJob(db, job.id, workerId);
     } catch (e) {
-      const outcome = await failJob(db, job, e);
+      const outcome = await failJob(db, job, e, workerId);
       console.error(`[worker] job ${job.id} ${job.kind} failed (${outcome}):`, (e as Error).message);
       if (outcome === "dead") await raiseAlert(db, `dead_job:${job.id}`, "critical", `Job ${job.kind} #${job.id} failed permanently: ${(e as Error).message}`, job.incident_id);
     }

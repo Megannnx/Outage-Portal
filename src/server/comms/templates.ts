@@ -3,9 +3,9 @@
  * Published wording is immutable (DB trigger). A different administrator must
  * approve (four-eyes) unless TEMPLATE_SELF_APPROVAL=true for single-admin setups.
  */
-import { and, desc, eq, max } from "drizzle-orm";
+import { and, desc, eq, inArray, max } from "drizzle-orm";
 import type { DB } from "../db/client";
-import { communicationTemplates, templateApprovals, templateVersions } from "../db/schema";
+import { auditLogs, communicationTemplates, templateApprovals, templateVersions } from "../db/schema";
 import { clock } from "../lib/clock";
 import { badRequest, conflict, forbidden, notFound } from "../lib/errors";
 import { audit, type Actor } from "../audit/audit";
@@ -26,6 +26,20 @@ async function loadVersion(db: DB, id: string) {
     .innerJoin(communicationTemplates, eq(communicationTemplates.id, templateVersions.templateId)).where(eq(templateVersions.id, id));
   if (!row) throw notFound("Template version not found");
   return row;
+}
+
+/**
+ * Everyone who shaped this version's wording: its creator plus anyone the audit log
+ * shows creating, editing or submitting it. None of them may approve it (four-eyes).
+ * Starter wording seeded by the system has no human contributor.
+ */
+async function versionContributors(db: DB, v: { id: string; createdBy: string | null }) {
+  const rows = await db.select({ actorId: auditLogs.actorId }).from(auditLogs).where(and(
+    eq(auditLogs.entityType, "template_version"), eq(auditLogs.entityId, v.id),
+    inArray(auditLogs.action, ["template.draft_created", "template.draft_updated", "template.submitted"])));
+  const ids = new Set<string>(rows.map((r) => r.actorId).filter((x): x is string => !!x));
+  if (v.createdBy) ids.add(v.createdBy);
+  return ids;
 }
 
 export async function createTemplate(db: DB, actor: Actor, input: { kind: string; audience: "all" | "resident" | "isp"; name: string; description?: string }) {
@@ -74,8 +88,8 @@ export async function submitForApproval(db: DB, actor: Actor, versionId: string)
 export async function approveVersion(db: DB, actor: Actor, versionId: string, comment = "") {
   const { v, t } = await loadVersion(db, versionId);
   if (v.status !== "pending_approval") throw badRequest("This version is not awaiting approval");
-  if (v.createdBy && v.createdBy === actor.id && process.env.TEMPLATE_SELF_APPROVAL !== "true")
-    throw forbidden("You cannot approve your own wording — another administrator must approve it");
+  if (process.env.TEMPLATE_SELF_APPROVAL !== "true" && (await versionContributors(db, v)).has(actor.id ?? ""))
+    throw forbidden("You cannot approve your own wording (you wrote, edited or submitted this version) — another administrator must approve it");
   const check = checkTemplate(t.kind, v.subject, v.body);
   if (!check.ok) throw badRequest(check.errors.join("; "), check);
   await assertNoPrivateTerms(db, `${v.subject}\n${v.body}`, "This wording");

@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { api } from "@/lib/client";
+import { safeNext } from "@/lib/safe-next";
 import { Button, ErrorNote, Field, inputCls } from "@/components/ui";
 
 export default function Login() {
@@ -12,7 +13,8 @@ export default function Login() {
     try {
       const r = await api<{ mfaPending: boolean }>("/api/auth/login", { body: { email, password } });
       const next = new URLSearchParams(location.search).get("next");
-      location.href = r.mfaPending ? `/login/mfa${next ? `?next=${encodeURIComponent(next)}` : ""}` : next && next.startsWith("/") && !next.startsWith("//") ? next : "/";
+      const target = safeNext(next, location.origin);
+      location.href = r.mfaPending ? `/login/mfa${target !== "/" ? `?next=${encodeURIComponent(target)}` : ""}` : target;
     } catch (e) { setErr((e as Error).message); setBusy(false); }
   }
   return (

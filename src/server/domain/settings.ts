@@ -34,16 +34,45 @@ export const SettingsSchema = z.object({
   bounceInvalidThreshold: z.number().int().min(1).max(10).default(2),
   /** Minimum extraction confidence for a fact to be pre-ticked. */
   extractionConfidence: z.number().min(0).max(1).default(0.8),
-  /** NetXMS event names. */
-  downEvents: z.array(z.string()).default(["SYS_NODE_DOWN", "SYS_NODE_UNREACHABLE", "SYS_IF_DOWN"]),
-  upEvents: z.array(z.string()).default(["SYS_NODE_UP", "SYS_IF_UP"]),
+  /**
+   * NetXMS event names (push webhook). Only whole-device events: a site is down when its
+   * main router stops responding, never because one port or interface went down.
+   */
+  downEvents: z.array(z.string()).default(["SYS_NODE_DOWN", "SYS_NODE_UNREACHABLE"]),
+  upEvents: z.array(z.string()).default(["SYS_NODE_UP"]),
   monitoringSilenceAlertMinutes: z.number().int().min(5).max(1440).default(60),
+  /**
+   * NetXMS Web API (pull). Alarm event codes that mean "the device itself is down":
+   * 28 = SYS_NODE_DOWN, 68 = SYS_NODE_UNREACHABLE. Interface alarms (4/5, 45, 46, 62, 63) never count.
+   */
+  netxmsDownEventCodes: z.array(z.number().int()).default([28, 68]),
+  netxmsPollSeconds: z.number().int().min(30).max(600).default(60),
+  /** Daily Managed Networks port report, local time (Africa/Johannesburg), every day of the week. */
+  netxmsReportTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default("07:00"),
+  netxmsManagedNetworksName: z.string().default("Managed Networks (3rd Party Monitoring)"),
+  /** Found by the scan and kept here so the container is never searched for by name again. */
+  netxmsManagedNetworksId: z.number().int().nullable().default(null),
+  /** Who gets the daily port report. Not decided yet (17 Nov 2026) — the report is only shown in the portal until set. */
+  netxmsReportRecipients: z.array(z.string().email()).default([]),
   /** Telegram backup parser: regexes with named groups `object` and `state` (down|up words). */
   telegramPatterns: z.array(z.string()).default([
     "(?<object>[A-Z0-9][\\w .\\-/]+?)\\s+(?:is|went|changed to)\\s+(?<state>down|up|unreachable|offline|online)",
   ]),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
+
+/**
+ * Resident safety lock for one resident delivery, read at the moment of sending.
+ * Returns why the delivery must not go out, or null when it may.
+ */
+export function residentLockReason(s: Pick<Settings, "residentDelivery" | "residentTestAccounts">, d: { channel: string; address: string }): string | null {
+  if (s.residentDelivery === "live") return null;
+  if (s.residentDelivery === "test") {
+    const isTestAccount = d.channel === "client_api" && d.address.startsWith("account:") && s.residentTestAccounts.includes(d.address.slice("account:".length));
+    return isTestAccount ? null : "Resident test mode — real residents are not contacted";
+  }
+  return "Resident sending is locked until go-live (Admin › Settings)";
+}
 
 export async function getSettings(db: Tx): Promise<Settings> {
   const rows = await db.select().from(settings);

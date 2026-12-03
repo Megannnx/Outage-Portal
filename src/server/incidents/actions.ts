@@ -239,9 +239,17 @@ export async function submitTechnicalUpdate(db: DB, actor: Actor, input: {
     const results: { incidentId: string; updateId: string; changes: string[]; communications: CreatedComm[] }[] = [];
     const now = clock.now();
     const settings = await getSettings(tx);
-    for (const [i, t] of targets.entries()) {
+    const plans = [] as Awaited<ReturnType<typeof planTechnicalUpdate>>[];
+    for (const t of targets) {
       const plan = await planTechnicalUpdate(tx, (t.techState ?? {}) as TechState, facts);
       if (plan.errors.length) throw badRequest(plan.errors.join(". "));
+      plans.push(plan);
+    }
+    // One combined ISP message for the group, sent by the first incident that actually sends an
+    // update (an incident still validating sends nothing, so it must not be the one carrying it).
+    const groupSender = targets.findIndex((t, k) => t.phase === "active" && !!plans[k].requestedKind && !input.internalOnly);
+    for (const [i, t] of targets.entries()) {
+      const plan = plans[i];
       const meaningful = !!plan.requestedKind && !input.internalOnly;
       const [upd] = await tx.insert(technicalUpdates).values({
         incidentId: t.id, authorId: actor.id!, originalText: input.text, extraction: extraction as object, confirmedFacts: facts as object,
@@ -256,7 +264,7 @@ export async function submitTechnicalUpdate(db: DB, actor: Actor, input: {
       if (meaningful && t.phase === "active") {
         comms = await createCommunications(tx, {
           incidentId: t.id, requestedKind: plan.requestedKind!, purpose: "technical", idempotencyBase: `tech:${upd.id}`,
-          triggeredBy: actor.id, technicalUpdateId: upd.id, isp: targets.length > 1 ? (i === 0 ? "group" : "skip") : "self",
+          triggeredBy: actor.id, technicalUpdateId: upd.id, isp: targets.length > 1 ? (i === groupSender ? "group" : "skip") : "self",
         });
         if (comms.length && settings.resetIntervalOnImmediate) await scheduleNextUpdate(tx, t.id, now);
         await tx.update(technicalUpdates).set({ communicationIds: comms.map((c) => c.id) }).where(eq(technicalUpdates.id, upd.id));
@@ -315,6 +323,9 @@ export async function createDispatch(db: DB, actor: Actor, input: { incidentId: 
   });
 }
 
+/** Acknowledgement links in dispatch emails stop working after this long. */
+export const DISPATCH_LINK_HOURS = 72;
+
 export async function acknowledgeDispatchByToken(db: DB, token: string, name: string) {
   return db.transaction(async (tx) => {
     const [d] = await tx.select().from(technicianDispatches).where(eq(technicianDispatches.ackTokenHash, sha256(token))).for("update");
@@ -322,6 +333,7 @@ export async function acknowledgeDispatchByToken(db: DB, token: string, name: st
     if (d.acknowledgedAt) return d;
     if (d.status === "cancelled" || d.status === "completed") throw badRequest("This dispatch is closed");
     const now = clock.now();
+    if (now.getTime() - d.requestedAt.getTime() > DISPATCH_LINK_HOURS * 3600_000) throw badRequest("This dispatch link has expired — ask the NOC to resend the dispatch");
     const [u] = await tx.update(technicianDispatches).set({ status: "acknowledged", acknowledgedAt: now, acknowledgedBy: name.slice(0, 100) }).where(eq(technicianDispatches.id, d.id)).returning();
     await audit(tx, { id: null, label: `Technician: ${name}` }, "dispatch.acknowledged", "technician_dispatch", d.id);
     await addTimeline(tx, d.incidentId, "dispatch", `Dispatch ${d.reference} acknowledged by ${name}`, { id: null, label: name });

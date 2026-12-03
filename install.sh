@@ -180,6 +180,12 @@ BOUNCE_IMAP_HOST=
 BOUNCE_IMAP_USER=
 BOUNCE_IMAP_PASSWORD=
 
+# NetXMS Web API — the portal reads alarms and port states (read-only NetXMS user).
+# Fill in the user and password yourself, then: sudo atec-portal restart
+NETXMS_API_URL=http://172.26.23.3:8000
+NETXMS_API_USER=
+NETXMS_API_PASSWORD=
+
 # Optional: only accept NetXMS events from this IP
 INGEST_ALLOWED_IPS=
 # Optional AI cross-check for technical updates

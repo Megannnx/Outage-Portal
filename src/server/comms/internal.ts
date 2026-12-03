@@ -5,7 +5,7 @@
  */
 import { and, eq, inArray } from "drizzle-orm";
 import type { DB, Tx } from "../db/client";
-import { recipients, technicianDispatches, users } from "../db/schema";
+import { internalSends, recipients, technicianDispatches, users } from "../db/schema";
 import { enqueue } from "../scheduler/jobs";
 import { clock } from "../lib/clock";
 import { getAdapter, DeliveryError } from "./adapters";
@@ -47,12 +47,15 @@ export async function runInternalNotify(db: DB, payload: InternalMessage) {
     await raiseAlert(db, "adapter_config:smtp", "critical", `SMTP is not configured (${err}). Internal notifications cannot be sent.`);
     throw new DeliveryError(err, true);
   }
+  const done = new Set((await db.select({ a: internalSends.address }).from(internalSends).where(eq(internalSends.messageKey, payload.key))).map((r) => r.a));
   for (const to of payload.to) {
+    if (done.has(to)) continue; // already sent on an earlier attempt
     await adapter.send({
       deliveryId: sha256(`${payload.key}|${to}`).slice(0, 32), address: to, subject: payload.subject, text: payload.text,
       html: `<pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${payload.text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`,
       meta: { incidentReference: "", siteCode: "", audience: "internal", kind: "internal" },
     });
+    await db.insert(internalSends).values({ messageKey: payload.key, address: to, sentAt: clock.now() }).onConflictDoNothing();
   }
   await resolveAlert(db, `internal_no_recipients:${payload.key}`);
   if (payload.dispatchId) {

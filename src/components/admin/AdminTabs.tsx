@@ -3,10 +3,11 @@ import clsx from "clsx";
 import { useEffect, useState } from "react";
 import { Templates } from "./Templates";
 import { Policies, Recipients, Sites, System, Users } from "./Config";
+import { Netxms } from "./Netxms";
 
 const TABS = [
   { key: "templates", label: "Communication templates" }, { key: "sites", label: "Sites & monitoring" }, { key: "recipients", label: "ISPs & contacts" },
-  { key: "policies", label: "Policies & escalations" }, { key: "users", label: "Users" }, { key: "system", label: "System health & audit" },
+  { key: "policies", label: "Policies & escalations" }, { key: "users", label: "Users" }, { key: "netxms", label: "NetXMS" }, { key: "system", label: "System health & audit" },
 ];
 export function AdminTabs({ me }: { me: string }) {
   const [tab, setTab] = useState("templates");
@@ -25,6 +26,7 @@ export function AdminTabs({ me }: { me: string }) {
       {tab === "recipients" && <Recipients />}
       {tab === "policies" && <Policies />}
       {tab === "users" && <Users />}
+      {tab === "netxms" && <Netxms />}
       {tab === "system" && <System />}
     </div>
   );

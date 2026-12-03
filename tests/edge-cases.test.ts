@@ -462,7 +462,7 @@ it("Headend IP identifies the site when no object ID is registered (interface ev
   await w.db.insert(s.siteMonitoringIdentifiers).values({ siteId: w.hzd.id, source: "netxms", matchType: "ip", value: "10.75.9.1", critical: true });
   const ts = Math.floor(at().getTime() / 1000);
   const ifEv = await processEvent(w.db, fromNetxms({ event: "SYS_IF_DOWN", object_id: 777, object_name: "HZD L3GR10", ip: "10.75.9.1", timestamp: ts, interface: "ether3" }, st));
-  expect(ifEv.result).toBe("unmatched");
+  expect(ifEv.result).toBe("ignored"); // interface events are not site events at all (only the main router counts)
   const r = await processEvent(w.db, fromNetxms({ event: "SYS_NODE_DOWN", object_id: 777, object_name: "HZD L3GR10", ip: "10.75.9.1", timestamp: ts + 1 }, st));
   expect(r.result).toBe("processed");
   expect((await incidentFor(w.db, w.hzd.id)).phase).toBe("validating");

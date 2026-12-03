@@ -49,7 +49,9 @@ export async function login(email: string, password: string) {
     await audit(db, { id: u.id, label: u.email, ip: clientIp() }, "auth.login_failed", "user", u.id);
     throw generic;
   }
-  await db.update(users).set({ failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() }).where(eq(users.id, u.id));
+  // With two-factor enrolled, the failure counter is only cleared by a correct code
+  // (verifyMfa), so signing in again does not reset the code-guessing limit.
+  await db.update(users).set(u.mfaEnabled ? { lastLoginAt: new Date() } : { failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() }).where(eq(users.id, u.id));
   const token = randomToken();
   await db.insert(sessions).values({
     userId: u.id, tokenHash: sha256(token), mfaVerified: !u.mfaEnabled,
@@ -98,11 +100,36 @@ export async function verifyMfa(code: string) {
   if (!u) throw new AppError("unauthenticated", "Please sign in", 401);
   const db = getDb();
   const [row] = await db.select().from(users).where(eq(users.id, u.id));
+  await assertNotLocked(row, u.sessionId);
   if (!row.mfaSecretEnc || !authenticator.check(code.replace(/\s/g, ""), await decrypt(row.mfaSecretEnc))) {
     await audit(db, { id: u.id, label: u.email, ip: clientIp() }, "auth.mfa_failed", "user", u.id);
+    await recordMfaFailure(row, u.sessionId);
     throw new AppError("bad_code", "That code is not valid", 400);
   }
+  await db.update(users).set({ failedLogins: 0, lockedUntil: null }).where(eq(users.id, u.id));
   await db.update(sessions).set({ mfaVerified: true }).where(eq(sessions.id, u.sessionId));
+}
+
+/**
+ * Wrong authenticator codes count towards the same lock as wrong passwords: after
+ * MAX_FAILS the account is locked for LOCK_MIN minutes and the half-signed-in session
+ * is revoked, so codes cannot be guessed at network speed.
+ */
+async function recordMfaFailure(row: typeof users.$inferSelect, sessionId: string) {
+  const db = getDb();
+  const [r] = await db.update(users).set({ failedLogins: sql`${users.failedLogins} + 1` }).where(eq(users.id, row.id)).returning({ fails: users.failedLogins });
+  if (r && r.fails >= MAX_FAILS) {
+    await db.update(users).set({ lockedUntil: new Date(Date.now() + LOCK_MIN * 60_000) }).where(eq(users.id, row.id));
+    await db.update(sessions).set({ revokedAt: new Date() }).where(eq(sessions.id, sessionId));
+    throw new AppError("locked", "Too many failed attempts. Sign in again in a few minutes.", 429);
+  }
+}
+
+async function assertNotLocked(row: typeof users.$inferSelect, sessionId: string) {
+  if (row.lockedUntil && row.lockedUntil > new Date()) {
+    await getDb().update(sessions).set({ revokedAt: new Date() }).where(eq(sessions.id, sessionId));
+    throw new AppError("locked", "Too many failed attempts. Sign in again in a few minutes.", 429);
+  }
 }
 
 export async function beginMfaSetup() {
@@ -119,8 +146,12 @@ export async function confirmMfaSetup(code: string) {
   if (!u) throw new AppError("unauthenticated", "Please sign in", 401);
   const db = getDb();
   const [row] = await db.select().from(users).where(eq(users.id, u.id));
-  if (!row.mfaSecretEnc || !authenticator.check(code.replace(/\s/g, ""), await decrypt(row.mfaSecretEnc))) throw new AppError("bad_code", "That code is not valid", 400);
-  await db.update(users).set({ mfaEnabled: true }).where(eq(users.id, u.id));
+  await assertNotLocked(row, u.sessionId);
+  if (!row.mfaSecretEnc || !authenticator.check(code.replace(/\s/g, ""), await decrypt(row.mfaSecretEnc))) {
+    await recordMfaFailure(row, u.sessionId);
+    throw new AppError("bad_code", "That code is not valid", 400);
+  }
+  await db.update(users).set({ mfaEnabled: true, failedLogins: 0, lockedUntil: null }).where(eq(users.id, u.id));
   await db.update(sessions).set({ mfaVerified: true }).where(eq(sessions.id, u.sessionId));
   await audit(db, { id: u.id, label: u.email }, "auth.mfa_enabled", "user", u.id);
 }

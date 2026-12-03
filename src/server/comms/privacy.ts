@@ -13,21 +13,33 @@ const ALWAYS_PRIVATE = ["Connexifi", "Connexify", "Gaia"];
 
 export async function privateTerms(db: Tx): Promise<string[]> {
   const provs = await db.select({ name: backhaulProviders.name, publicName: backhaulProviders.publicName, aliases: backhaulProviders.aliases }).from(backhaulProviders);
-  const siteNames = (await db.select({ name: sites.name }).from(sites)).map((s) => s.name.toLowerCase());
   const terms = new Set<string>(ALWAYS_PRIVATE);
   for (const p of provs) for (const t of [p.name, p.publicName, ...(p.aliases ?? [])]) if (t && t.trim().length >= 3) terms.add(t.trim());
-  // A term that is part of a site name (e.g. "Arun" in "Arun Place") would block legitimate wording.
-  return [...terms].filter((t) => !siteNames.some((n) => n.includes(t.toLowerCase())));
+  return [...terms];
+}
+
+/** Site names may legitimately contain a provider word (e.g. "Arun" in "Arun Place"). */
+export async function siteNamePhrases(db: Tx): Promise<string[]> {
+  return (await db.select({ name: sites.name }).from(sites)).map((s) => s.name.trim()).filter(Boolean);
 }
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const wordRe = (t: string, flags = "iu") => new RegExp(`(^|[^\\p{L}\\p{N}])${esc(t)}($|[^\\p{L}\\p{N}])`, flags);
 
-export function findPrivateTerm(text: string, terms: string[]): string | null {
-  for (const t of terms) if (new RegExp(`(^|[^\\p{L}\\p{N}])${esc(t)}($|[^\\p{L}\\p{N}])`, "iu").test(text)) return t;
+/**
+ * First private term found in `text`, or null. `allowed` are whole phrases (site names)
+ * that are blanked out before matching, so "Arun Place" passes but "Arun" on its own,
+ * or "Arun Wireless", is still caught. A provider word is never switched off globally.
+ */
+export function findPrivateTerm(text: string, terms: string[], allowed: string[] = []): string | null {
+  let t = text;
+  // Longest first, so "Silver Lakes Estate" is removed before "Silver Lakes".
+  for (const a of [...allowed].sort((x, y) => y.length - x.length)) if (a.length >= 3) t = t.replace(wordRe(a, "giu"), "$1 $2");
+  for (const term of terms) if (wordRe(term).test(t)) return term;
   return null;
 }
 
 export async function assertNoPrivateTerms(db: Tx, text: string, what: string) {
-  const hit = findPrivateTerm(text, await privateTerms(db));
+  const hit = findPrivateTerm(text, await privateTerms(db), await siteNamePhrases(db));
   if (hit) throw badRequest(`${what} mentions "${hit}". Backhaul providers are kept private and must not appear in client communications — please reword.`);
 }

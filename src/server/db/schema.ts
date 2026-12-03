@@ -8,7 +8,7 @@
  */
 import { sql } from "drizzle-orm";
 import {
-  bigserial, boolean, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey,
+  bigserial, boolean, date, doublePrecision, index, integer, jsonb, pgEnum, pgTable, primaryKey,
   text, timestamp, uniqueIndex, uuid,
 } from "drizzle-orm/pg-core";
 
@@ -151,7 +151,11 @@ export const siteMonitoringIdentifiers = pgTable("site_monitoring_identifiers", 
   /** Only critical objects (headend/uplink) decide whether the SITE is down. */
   critical: boolean("critical").notNull().default(true),
   label: text("label").notNull().default(""),
-}, (t) => [uniqueIndex("smi_uq").on(t.source, t.matchType, t.value)]);
+}, (t) => [
+  // A device may serve several sites (one shared main router), but only once per site.
+  uniqueIndex("smi_uq").on(t.siteId, t.source, t.matchType, t.value),
+  index("smi_value_idx").on(t.source, t.matchType, t.value),
+]);
 
 /** Last known state of each monitored object — protects against out-of-order events. */
 export const monitoredObjectState = pgTable("monitored_object_state", {
@@ -596,3 +600,60 @@ export const auditLogs = pgTable("audit_logs", {
   prevHash: text("prev_hash").notNull(),
   hash: text("hash").notNull(),
 }, (t) => [index("audit_entity_idx").on(t.entityType, t.entityId), index("audit_at_idx").on(t.at)]);
+
+/** Internal / dispatch email recipients already sent, so a retried job never re-sends to them. */
+export const internalSends = pgTable("internal_sends", {
+  messageKey: text("message_key").notNull(),
+  address: text("address").notNull(),
+  sentAt: ts("sent_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ name: "internal_sends_pk", columns: [t.messageKey, t.address] })]);
+
+// ───────────────────────────── NetXMS Web API ─────────────────────────────
+
+/** Local copy of NetXMS object IDs and names, so nothing is searched for by name on every run. */
+export const netxmsObjects = pgTable("netxms_objects", {
+  id: integer("id").primaryKey(),
+  class: text("class").notNull().default(""),   // node | interface | container | …
+  name: text("name").notNull().default(""),
+  alias: text("alias").notNull().default(""),
+  primaryIp: text("primary_ip").notNull().default(""),
+  /** null = not looked up yet. */
+  parentIds: integer("parent_ids").array(),
+  details: jsonb("details").notNull().default(sql`'{}'::jsonb`),
+  seenAt: ts("seen_at").notNull().defaultNow(),
+  detailsAt: ts("details_at"),
+});
+
+export const netxmsScans = pgTable("netxms_scans", {
+  id: id(),
+  startedAt: ts("started_at").notNull().defaultNow(),
+  finishedAt: ts("finished_at"),
+  status: text("status").notNull().default("running"), // running | done | failed
+  summary: jsonb("summary").notNull().default(sql`'{}'::jsonb`),
+  /** Sites the scan could not link on its own, with candidate devices. */
+  review: jsonb("review").notNull().default(sql`'[]'::jsonb`),
+  error: text("error"),
+});
+
+/** Ports currently not in their expected state, with the first time the portal saw it. */
+export const netxmsPortStates = pgTable("netxms_port_states", {
+  interfaceId: integer("interface_id").primaryKey(),
+  nodeId: integer("node_id"),
+  problem: text("problem").notNull(), // expected_up_is_down | expected_down_is_up
+  firstSeenAt: ts("first_seen_at").notNull(),
+  lastSeenAt: ts("last_seen_at").notNull(),
+});
+
+export const netxmsPortReports = pgTable("netxms_port_reports", {
+  id: id(),
+  reportDate: date("report_date", { mode: "string" }).notNull(), // YYYY-MM-DD in the display time zone
+  status: text("status").notNull().default("queued"), // queued | running | done | failed
+  trigger: text("trigger").notNull().default("schedule"), // schedule | manual
+  startedAt: ts("started_at"),
+  containerId: integer("container_id"),
+  generatedAt: ts("generated_at"),
+  summary: jsonb("summary").notNull().default(sql`'{}'::jsonb`),
+  rows: jsonb("rows").notNull().default(sql`'[]'::jsonb`),
+  error: text("error"),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("netxms_port_reports_date_uq").on(t.reportDate)]);
