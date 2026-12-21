@@ -118,9 +118,7 @@ export async function runEscalationSweep(db: DB) {
           });
           await tx.update(escalations).set({ notified: to }).where(eq(escalations.id, row.id));
           await addTimeline(tx, c.incidentId, "escalation", `Escalation L${rule.level}: ${TRIGGERS[trigger]} (${to.length} notified)`);
-          const alertKey = trigger === "cause_overdue" ? `cause_overdue:${c.incidentId}` : trigger === "dispatch_unacknowledged" ? `dispatch_unack:${c.subjectRef}` :
-            trigger === "rfo_overdue" ? `rfo_overdue:${c.incidentId}` : trigger === "technical_update_overdue" ? `tech_overdue:${c.incidentId}` : `esc:${trigger}:${c.incidentId}:${c.subjectRef}`;
-          await raiseAlert(tx, alertKey, rule.level >= 2 ? "critical" : "warning", c.message, c.incidentId);
+          await raiseAlert(tx, alertKeyFor(trigger, c.incidentId, c.subjectRef), rule.level >= 2 ? "critical" : "warning", c.message, c.incidentId);
         }
       }
       // Auto-resolve escalations whose condition has cleared.
@@ -128,8 +126,27 @@ export async function runEscalationSweep(db: DB) {
       for (const e of openEsc) {
         if (!live.has(`${e.incidentId}|${e.ruleId}|${e.subjectRef}`)) await tx.update(escalations).set({ resolvedAt: now }).where(eq(escalations.id, e.id));
       }
+      // …and the alerts they raised: an alert stays open only while its condition is still live.
+      const liveAlerts = new Set(conds.map((c) => alertKeyFor(trigger, c.incidentId, c.subjectRef)));
+      const prefix = ALERT_PREFIX[trigger];
+      const openAlerts = await tx.select({ key: alerts.key }).from(alerts).where(and(isNull(alerts.resolvedAt), sql`${alerts.key} like ${prefix + "%"}`));
+      for (const a of openAlerts) if (!liveAlerts.has(a.key)) await resolveAlert(tx, a.key);
     });
   }
+  // "No recipients configured" warnings for escalation e-mails whose escalation has been resolved.
+  await db.execute(sql`update system_alerts a set resolved_at = ${now.toISOString()}::timestamptz
+    where a.resolved_at is null and a.key like 'internal_no_recipients:esc:%'
+      and exists (select 1 from escalations e where e.resolved_at is not null and a.key = 'internal_no_recipients:esc:' || e.id::text)`);
+}
+
+const ALERT_PREFIX: Record<Trigger, string> = {
+  cause_overdue: "cause_overdue:", dispatch_unacknowledged: "dispatch_unack:", rfo_overdue: "rfo_overdue:", technical_update_overdue: "tech_overdue:",
+  dispatch_not_created: "esc:dispatch_not_created:", eta_passed: "esc:eta_passed:", communication_overdue: "esc:communication_overdue:", delivery_failed: "esc:delivery_failed:",
+};
+
+export function alertKeyFor(trigger: Trigger, incidentId: string, subjectRef: string): string {
+  return trigger === "cause_overdue" ? `cause_overdue:${incidentId}` : trigger === "dispatch_unacknowledged" ? `dispatch_unack:${subjectRef}` :
+    trigger === "rfo_overdue" ? `rfo_overdue:${incidentId}` : trigger === "technical_update_overdue" ? `tech_overdue:${incidentId}` : `esc:${trigger}:${incidentId}:${subjectRef}`;
 }
 
 /** Platform health: monitoring silence, stuck queues, dead jobs, bouncing ISPs. */

@@ -16,7 +16,7 @@ NETXMS_API_PASSWORD=<set by the administrator, never in chat>
 
 | Job | When | NetXMS calls |
 |---|---|---|
-| Site outage detection | every 60 s (`netxmsPollSeconds`) | `GET /v1/alarms` |
+| Site outage detection | every 60 s (`netxmsPollSeconds`) | `GET /v1/alarms` (a summary list on 5.0.8), plus `GET /v1/alarms/{id}` once per alarm on a main router to read its event code |
 | Device-ID scan | on first start, then weekly, or "Scan NetXMS now" | `POST /v1/objects/query` with `type == NODE` and `type == CONTAINER`, plus one `GET /v1/objects/{id}` per container not cached in the last 7 days |
 | Managed Networks port report | every day at 07:00 SAST, Monday–Sunday (`netxmsReportTime`) | two plain filter queries + cached, throttled `GET /v1/objects/{id}` |
 
@@ -26,7 +26,7 @@ NETXMS_API_PASSWORD=<set by the administrator, never in chat>
 
 **Shared routers.** One SR can serve several portal sites (e.g. the Anemoon SR serves Annemoon Estate and Annemoon Village). Link it to each site with the **shared router** tick box under "Use this container"; the first site takes the SR's abbreviation as its code, the others keep theirs. When the router goes down, every linked site gets its own incident, messages and RFO; one "up" restores them all.
 
-**Daily port report.** Ports at the sites under Managed Networks whose operational state is not their expected state: expected UP but DOWN, or expected DOWN but UP. Ignore/Auto, unmanaged and disabled ports are left out; ports that are correct are not listed. NetXMS has no "down since" time, so the portal records when it first saw each port wrong. CSV download per day in Admin › NetXMS.
+**Daily port report.** Ports at the sites under Managed Networks whose operational state is not their expected state: expected UP but DOWN, or expected DOWN but UP. Ignore/Auto, unmanaged and disabled ports are left out; ports that are correct are not listed. The site containers named in `netxmsReportExcludeSites` (default **FSN Networks** and **GAIA Fibonacci**, decided 21 Dec 2026: they are not reported to anyone) are left out completely. NetXMS has no "down since" time, so the portal records when it first saw each port wrong. CSV download per day in Admin › NetXMS.
 
 > **TODO — report recipients (decided later, 17 Nov 2026).** The report is not emailed yet. Decide who receives it (one list, or each client only their own sites) and set `netxmsReportRecipients`; the readiness check shows a warning until then.
 

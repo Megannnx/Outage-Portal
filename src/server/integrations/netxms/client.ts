@@ -158,23 +158,39 @@ export class NetxmsClient {
     return this.request<Record<string, any>>("GET", `/v1/objects/${Math.trunc(id)}`);
   }
 
+  /**
+   * Active alarms. NetXMS 5.0.8 returns only a summary per alarm here
+   * (id, severity, state, source, message, lastChangeTime) — no event code or creation
+   * time; use alarm(id) for those.
+   */
   async alarms(): Promise<NxAlarm[]> {
     const raw = await this.request<unknown>("GET", "/v1/alarms");
     const list = Array.isArray(raw) ? raw : ((raw as any)?.alarms ?? []);
-    return (list as any[]).map((a) => ({
-      id: Number(a.id),
-      source: Number(a.source ?? a.sourceObject ?? a.sourceObjectId ?? 0),
-      eventCode: Number(a.eventCode ?? a.sourceEventCode ?? 0),
-      eventName: String(a.eventName ?? ""),
-      state: Number(a.state ?? 0),
-      severity: Number(a.severity ?? a.currentSeverity ?? 0),
-      message: String(a.message ?? ""),
-      key: String(a.key ?? ""),
-      creationTime: nxTime(a.creationTime),
-      lastChangeTime: nxTime(a.lastChangeTime),
-    }));
+    return (list as any[]).map(parseAlarm);
+  }
+
+  /** One alarm with all its details (event code, creation time, key). */
+  async alarm(id: number): Promise<NxAlarm> {
+    const raw = await this.request<any>("GET", `/v1/alarms/${Math.trunc(id)}`);
+    return parseAlarm(raw?.alarm ?? raw);
   }
 }
+
+export function parseAlarm(a: any): NxAlarm {
+  return {
+    id: Number(a.id ?? a.alarmId),
+    source: Number(a.source ?? a.sourceObject ?? a.sourceObjectId ?? 0),
+    eventCode: Number(a.eventCode ?? a.sourceEventCode ?? 0),
+    eventName: String(a.eventName ?? ""),
+    state: Number(a.state ?? 0),
+    severity: Number(a.severity ?? a.currentSeverity ?? 0),
+    message: String(a.message ?? ""),
+    key: String(a.key ?? ""),
+    creationTime: nxTime(a.creationTime),
+    lastChangeTime: nxTime(a.lastChangeTime),
+  };
+}
+
 
 /**
  * Refuse anything but a plain filter: no `with` clauses, no `$` variables or object

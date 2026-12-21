@@ -24,6 +24,10 @@ import { clock } from "../../lib/clock";
 import type { NetxmsClient, NxAlarm } from "./client";
 
 const ACTIVE = new Set([0, 1]); // outstanding, acknowledged
+/** NetXMS's standard wording for SYS_NODE_DOWN / SYS_NODE_UNREACHABLE, used only when no event code is available. */
+const NODE_DOWN_TEXT = /^\s*node (is )?(down|unreachable)\b/i;
+/** Full alarm details by alarm id (alarm details never change their event code). */
+const detailCache = new Map<number, NxAlarm>();
 
 export interface PollResult { alarms: number; siteDownAlarms: number; downs: number; ups: number; results: { objectId: number; kind: "down" | "up"; result: string; incidentId?: string }[] }
 
@@ -47,8 +51,23 @@ export async function pollNetxmsAlarms(db: DB, client: NetxmsClient): Promise<Po
   await healthOk(db, "monitoring:netxms", "NetXMS events", { lastEvent: `alarm poll (${alarms.length} active alarms)` });
   await resolveAlert(db, "netxms_api_down");
 
+  // NetXMS 5.0.8's alarm list is a summary without event code or creation time: fetch the full
+  // alarm (one GET each, remembered) for active alarms on main routers only.
+  const onRouters = alarms.filter((a) => ACTIVE.has(a.state) && routerIds.has(a.source));
+  for (const a of onRouters) {
+    if (a.eventCode) continue;
+    let full = detailCache.get(a.id);
+    if (!full) {
+      try { full = await client.alarm(a.id); detailCache.set(a.id, full); }
+      catch (e) { console.error(`[netxms] alarm ${a.id} details:`, (e as Error).message); continue; }
+    }
+    a.eventCode = full.eventCode; a.eventName = full.eventName || a.eventName;
+    a.creationTime = full.creationTime ?? a.creationTime ?? a.lastChangeTime;
+  }
+  if (detailCache.size > 2000) detailCache.clear();
+
   const codes = new Set(settings.netxmsDownEventCodes);
-  const siteDown = alarms.filter((a) => ACTIVE.has(a.state) && codes.has(a.eventCode) && routerIds.has(a.source));
+  const siteDown = onRouters.filter((a) => codes.has(a.eventCode) || (!a.eventCode && NODE_DOWN_TEXT.test(a.message)));
   // One alarm per router: the oldest one is when the outage started.
   const firstBySource = new Map<number, NxAlarm>();
   for (const a of siteDown) {
@@ -65,7 +84,7 @@ export async function pollNetxmsAlarms(db: DB, client: NetxmsClient): Promise<Po
       source: "netxms", dedupeKey: `netxms-alarm:${a.id}`, kind: "down",
       eventName: a.eventName || (a.eventCode === 68 ? "SYS_NODE_UNREACHABLE" : "SYS_NODE_DOWN"),
       objectRef: String(objectId), objectName: names.get(objectId) ?? "",
-      occurredAt: notInFuture(a.creationTime), raw: { via: "netxms-api", alarm: { ...a } },
+      occurredAt: notInFuture(a.creationTime ?? a.lastChangeTime), raw: { via: "netxms-api", alarm: { ...a } },
     });
     if (r.result !== "duplicate") { out.downs++; out.results.push({ objectId, kind: "down", result: r.result, incidentId: r.incidentId }); }
   }
