@@ -88,7 +88,7 @@ export function Templates({ me }: { me: string }) {
               <Field label="Change note"><input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why is the wording changing?" /></Field>
               <div className="flex flex-wrap gap-2">
                 <Button onClick={saveDraft} disabled={!!preview && !preview.ok}>{draft ? "Save draft" : "Save as new draft"}</Button>
-                {draft && <Button variant="primary" onClick={() => act(() => api(`/api/admin/template-versions/${draft.id}`, { body: { action: "submit" } }))}>Submit for approval</Button>}
+                {draft && <Button variant="primary" disabled={!!preview && !preview.ok} onClick={() => act(() => api(`/api/admin/template-versions/${draft.id}`, { body: { action: "submit", edits: { subject, body, changeNote: note } } }))}>Submit for approval</Button>}
                 {published && <Button variant="ghost" onClick={() => confirm("Disable this template? The engine will fall back to the next template in its chain.") && act(() => api(`/api/admin/templates/${tpl.id}?reason=disabled`, { method: "DELETE" }))}>Disable</Button>}
               </div>
             </div>

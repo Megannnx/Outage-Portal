@@ -52,6 +52,8 @@ services:
     command: ["npx", "tsx", "src/worker/main.ts"]
     environment:
       RUN_MIGRATIONS_ON_START: "false"
+      # Raise an alert in the portal when the nightly backup fails or stops running.
+      BACKUP_ALERTS: "${BACKUP_ALERTS:-true}"
     # Run 2 replicas for resilience: workers coordinate through Postgres.
     deploy: { replicas: 2 }
     stop_grace_period: 30s
@@ -79,7 +81,8 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
     volumes: ["./backups:/backups", "./deploy/backup.sh:/backup.sh:ro"]
-    entrypoint: ["sh", "-c", "while true; do sh /backup.sh; sleep 86400; done"]
+    # Daily; after a failure, again every hour until one succeeds.
+    entrypoint: ["sh", "-c", "while true; do if sh /backup.sh; then sleep 86400; else sleep 3600; fi; done"]
     depends_on: { db: { condition: service_healthy } }
 
 volumes:

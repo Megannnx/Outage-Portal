@@ -40,11 +40,19 @@ Placeholders insert **verified** facts: `{{site_name}} {{estate_name}} {{inciden
 
 Wording also comes from three admin vocabularies flagged *customer-facing*: cause option "customer wording", fault "customer wording", provider "name used in messages". Treat changes there like template changes.
 
+## Saving policies and users
+
+* **Save policy** saves only the fields you changed. If another administrator changed the same field after you opened the page, nothing is saved and the message names the field: reload the page and make your change again.
+* Changing someone's email or password, or deactivating them, also cancels any setup link they have not used yet. Create a new one if they still need it.
+
 ## Exceptional workflows
 
 * **Close without RFO** (incident page, administrators only): requires a written reason; recorded in the audit log; optionally sends the approved *resolved (no RFO)* message.
+* **Final message could not be delivered** (incident page): if every ISP address failed, the incident stays open and shows *Send the final message again* (uses the contacts as they are now). Administrators can also close it without sending.
+* **Close outage manually** (incident page, administrators only): for an outage NetXMS can no longer end by itself. Needs the time service was restored and a reason; refused while NetXMS still reports the main router as down.
+* **Changes during an outage**: while a site is down it cannot be switched off and its router link cannot be changed or removed, also not through the sites spreadsheet. Everything else can be edited as usual.
 * **Sites that never need an RFO**: untick *RFO required* on the site; restoration sends the final message directly.
-* **Related outages**: when several sites on the same upstream POP or circuit fail together the portal suggests linking them. Technical accepts with one click; a single technical update then applies to all of them and each ISP gets one combined message.
+* **Related outages**: when several sites on the same upstream POP or circuit fail together the portal suggests linking them. Technical accepts with one click; a single technical update then applies to all of them and each ISP gets one combined message, naming only the affected sites that ISP serves. No special wording is needed in the templates.
 
 ## Reports
 

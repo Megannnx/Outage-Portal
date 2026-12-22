@@ -11,6 +11,25 @@ import { DeliveryError, type DeliveryAdapter, type OutboundMessage, type SendRes
 
 const transporters = new Map<string, Transporter>();
 
+/** Reply codes about our own login or connection, never about the recipient. */
+const LOGIN_CODES = new Set([421, 454, 530, 534, 535, 538]);
+
+/**
+ * Whose problem is it? A refused login, a daily sending limit (Gmail: "550 5.4.5 Daily user sending
+ * limit exceeded") or an unreachable server affects every message and is retried. Any other
+ * 5xx is about this recipient or message and is permanent.
+ */
+export function classifySmtpError(err: { responseCode?: number; code?: string; command?: string; response?: string; message?: string }): { transient: boolean; accountWide: boolean } {
+  const text = `${err.response ?? ""} ${err.message ?? ""}`;
+  if (typeof err.responseCode !== "number") {
+    // No server reply: connection, DNS, TLS or login trouble. EENVELOPE without a reply = an unusable address.
+    return err.code === "EENVELOPE" ? { transient: false, accountWide: false } : { transient: true, accountWide: true };
+  }
+  const accountWide = err.code === "EAUTH" || err.command === "MAIL FROM" || LOGIN_CODES.has(err.responseCode)
+    || /\b[45]\.4\.5\b|sending (limit|quota|rate)/i.test(text);
+  return { transient: accountWide || err.responseCode < 500, accountWide };
+}
+
 /**
  * Each network sends from its own mailbox (e.g. FSN → noreply@fibresuburb.co.za,
  * FMAS → noreply@fmas.co.za). SMTP_<NETWORK>_* overrides the shared SMTP_* value,
@@ -76,10 +95,9 @@ export const smtpAdapter: DeliveryAdapter = {
       return { status: "accepted", providerMessageId: messageId };
     } catch (e) {
       if (e instanceof DeliveryError) throw e;
-      const err = e as { responseCode?: number; code?: string; message: string };
-      // 5xx = permanent (bad mailbox, policy); 4xx / network = transient.
-      const permanent = typeof err.responseCode === "number" && err.responseCode >= 500;
-      throw new DeliveryError(err.message, !permanent, err.code ?? "smtp_error");
+      const err = e as { responseCode?: number; code?: string; command?: string; response?: string; message: string };
+      const c = classifySmtpError(err);
+      throw new DeliveryError(err.message, c.transient, err.code ?? "smtp_error", c.accountWide);
     }
   },
 };

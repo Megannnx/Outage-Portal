@@ -43,7 +43,7 @@ export interface PortRow {
   since: string; newToday: boolean;
 }
 export interface PortReportSummary {
-  container: string; sitesInContainer: number; sitesAffected: number; devicesAffected: number;
+  container: string; sitesInContainer: number; excludedSites?: string[]; sitesAffected: number; devicesAffected: number;
   problemPorts: number; newToday: number; interfacesChecked: number; apiCalls: number;
   recipients: string[]; delivery: string;
 }
@@ -112,17 +112,19 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
       for (const r of rows) found.push({ id: r.object.id, problem, fields: r.fields });
     }
 
+    const excluded = new Set(settings.netxmsReportExcludeSites.map(normName));
     const out: PortRow[] = [];
     const inScope: { id: number; problem: Problem; nodeId: number }[] = [];
     for (const f of found) {
       const path = await pathTo(db, client, f.id, containerId);
       if (!path || path.length < 3) continue; // not under Managed Networks
-      const iface = await getObject(db, client, f.id, 20 * HOUR); // fresh port details daily
       const siteId = path[path.length - 2];
       const chainObjs = new Map((await db.select().from(netxmsObjects).where(inArray(netxmsObjects.id, path))).map((o) => [o.id, o]));
+      const site = chainObjs.get(siteId);
+      if (site && excluded.has(normName(site.name))) continue; // site not reported (before any further NetXMS calls)
+      const iface = await getObject(db, client, f.id, 20 * HOUR); // fresh port details daily
       const nodeId = path.slice(1).find((id) => chainObjs.get(id)?.class === "node") ?? path[1];
       const node = chainObjs.get(nodeId) ?? await getObject(db, client, nodeId);
-      const site = chainObjs.get(siteId);
       const d = iface.details as Record<string, any>;
       inScope.push({ id: f.id, problem: f.problem, nodeId });
       out.push({
@@ -155,9 +157,11 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
     }
     out.sort((a, b) => a.site.localeCompare(b.site) || a.device.localeCompare(b.device) || a.port.localeCompare(b.port, undefined, { numeric: true }));
 
-    const sitesInContainer = Number(((await db.execute(sql`select count(*)::int as n from netxms_objects where class = 'container' and ${containerId} = any(parent_ids)`)).rows[0] as { n: number }).n);
+    const siteNames = (await db.execute(sql`select name from netxms_objects where class = 'container' and ${containerId} = any(parent_ids)`)).rows as { name: string }[];
+    const excludedSites = siteNames.filter((s) => excluded.has(normName(s.name))).map((s) => s.name);
+    const sitesInContainer = siteNames.length - excludedSites.length;
     const summary: PortReportSummary = {
-      container: container.name || settings.netxmsManagedNetworksName, sitesInContainer,
+      container: container.name || settings.netxmsManagedNetworksName, sitesInContainer, excludedSites,
       sitesAffected: new Set(out.map((r) => r.siteId)).size, devicesAffected: new Set(out.map((r) => r.deviceId)).size,
       problemPorts: out.length, newToday: out.filter((r) => r.newToday).length, interfacesChecked: checked, apiCalls: client.calls - callsBefore,
       recipients: settings.netxmsReportRecipients,
@@ -172,6 +176,8 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
     throw e;
   }
 }
+
+function normName(s: string): string { return s.trim().replace(/\s+/g, " ").toLowerCase(); }
 
 function fmtSpeed(v: unknown): string {
   const n = Number(v);

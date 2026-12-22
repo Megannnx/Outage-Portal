@@ -14,14 +14,14 @@ import { drain } from "@/server/scheduler/runner";
 
 type Obj = Record<string, any>;
 interface Fake {
-  token: string; logins: number; alarms: Obj[]; alarmsFail: boolean;
+  token: string; logins: number; alarms: Obj[]; alarmsFail: boolean; alarmDetails: Record<number, Obj>;
   objects: Record<number, Obj>; forbidden: Set<number>;
   query: (filter: string) => Obj[];
   calls: { method: string; path: string; body?: any }[];
 }
 
 function fakeNetxms(init: Partial<Fake> = {}) {
-  const f: Fake = { token: "tok-1", logins: 0, alarms: [], alarmsFail: false, objects: {}, forbidden: new Set(), query: () => [], calls: [], ...init };
+  const f: Fake = { token: "tok-1", logins: 0, alarms: [], alarmsFail: false, alarmDetails: {}, objects: {}, forbidden: new Set(), query: () => [], calls: [], ...init };
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetchImpl = (async (url: string, req: RequestInit) => {
     const path = new URL(url).pathname;
@@ -34,6 +34,8 @@ function fakeNetxms(init: Partial<Fake> = {}) {
     }
     if ((req.headers as Record<string, string>).authorization !== `Bearer ${f.token}`) return json(401, {});
     if (path === "/v1/alarms") { if (f.alarmsFail) throw new TypeError("fetch failed"); return json(200, f.alarms); }
+    const al = /^\/v1\/alarms\/(\d+)$/.exec(path);
+    if (al) return f.alarmDetails[Number(al[1])] ? json(200, f.alarmDetails[Number(al[1])]) : json(404, {});
     if (path === "/v1/objects/query") return json(200, f.query(body.query));
     const m = /^\/v1\/objects\/(\d+)$/.exec(path);
     if (m) {
@@ -115,6 +117,28 @@ describe("Site outages from NetXMS alarms", () => {
     expect((await incidentFor(w.db, w.hzd.id)).phase).toBe("restoring");
     const events = await w.db.select().from(s.monitoringEvents).where(eq(s.monitoringEvents.objectRef, "1001"));
     expect(new Set(events.map((e) => e.siteId)).size).toBe(2);
+  });
+
+  it("NetXMS 5.0.8 summary list (no event code): details are fetched for main-router alarms only, once", async () => {
+    // Exactly the shape netxms5 returned on 3 Dec 2026: id, severity, state, source, message, lastChangeTime.
+    const { f, client } = fakeNetxms({
+      alarms: [
+        { id: 9101, severity: 4, state: 0, source: 1001, message: "Node down", lastChangeTime: "2026-11-16T06:00:00Z" },
+        { id: 9102, severity: 2, state: 0, source: 1001, message: "Interface \"pppoe-out-Tarana\" changed state to DOWN", lastChangeTime: "2026-11-16T05:00:00Z" },
+        { id: 9103, severity: 2, state: 0, source: 7777, message: "Node down", lastChangeTime: "2026-11-16T05:00:00Z" }, // not a main router
+      ],
+      alarmDetails: {
+        9101: { id: 9101, source: 1001, eventCode: 28, eventName: "SYS_NODE_DOWN", state: 0, creationTime: "2026-11-16T06:00:00Z", message: "Node down" },
+        9102: { id: 9102, source: 1001, eventCode: 5, eventName: "SYS_IF_DOWN", state: 0, creationTime: "2026-11-16T05:00:00Z", message: "Interface down" },
+      },
+    });
+    const r = await pollNetxmsAlarms(w.db, client);
+    expect(r.downs).toBe(1);
+    expect((await incidentFor(w.db, w.dwv.id)).phase).toBe("validating");
+    const detailCalls = () => f.calls.filter((c) => /^\/v1\/alarms\/\d+$/.test(c.path)).map((c) => c.path);
+    expect(detailCalls().sort()).toEqual(["/v1/alarms/9101", "/v1/alarms/9102"]); // never 9103 (not a main router)
+    await pollNetxmsAlarms(w.db, client);
+    expect(detailCalls()).toHaveLength(2); // remembered, not fetched again
   });
 
   it("an unreachable API never marks a down site as restored, and alerts after 3 failed reads", async () => {
@@ -266,6 +290,33 @@ describe("Daily Managed Networks port report", () => {
     expect(rows[0].since).toBe(firstSeen);
     expect(rows[0].newToday).toBe(false);
     expect((await w.db.select().from(s.netxmsPortStates)).map((p) => p.interfaceId)).toEqual([9001]);
+  });
+
+  it("leaves out the sites that are never reported (FSN Networks, GAIA Fibonacci)", async () => {
+    const { f, client } = world();
+    const base = f.query;
+    f.query = (q) => q.includes("expectedState == 0")
+      ? [...base(q), row(9101, "interface", "ether3", { expectedState: "0", operState: "2", adminState: "1", status: "4" }), row(9201, "interface", "ether9", { expectedState: "0", operState: "2", adminState: "1", status: "4" })]
+      : base(q);
+    Object.assign(f.objects, {
+      9101: { id: 9101, class: "interface", name: "ether3", parents: [8101] },
+      9201: { id: 9201, class: "interface", name: "ether9", parents: [8201] },
+      8101: { id: 8101, class: "node", name: "FSN CORE", parents: [502] },
+      8201: { id: 8201, class: "node", name: "GAIA SW1", parents: [503] },
+      502: { id: 502, class: "container", name: "FSN Networks", parents: [500] },
+      503: { id: 503, class: "container", name: " gaia  fibonacci ", parents: [500] },
+    });
+    setNetxmsClientForTests(client);
+    await updateSettings(w.db, { netxmsManagedNetworksId: 500 }, null);
+    expect((await getSettings(w.db)).netxmsReportExcludeSites).toEqual(["FSN Networks", "GAIA Fibonacci"]);
+
+    await requestPortReport(w.db);
+    await drain(w.db);
+    const [rep] = await w.db.select().from(s.netxmsPortReports);
+    expect(rep.status).toBe("done");
+    expect((rep.rows as PortRow[]).map((r) => r.site)).toEqual(["Illovo Central", "Illovo Central"]);
+    expect((rep.summary as any).excludedSites.sort()).toEqual([" gaia  fibonacci ", "FSN Networks"].sort());
+    expect((await w.db.select().from(s.netxmsPortStates)).map((p) => p.interfaceId).sort()).toEqual([9001, 9003]);
   });
 
   it("is queued once a day at 07:00 Johannesburg time", async () => {

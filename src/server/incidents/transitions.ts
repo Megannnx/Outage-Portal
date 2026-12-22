@@ -21,7 +21,7 @@ type Status = Incident["status"];
  */
 export const ALLOWED: Record<Phase, Phase[]> = {
   validating: ["active", "interruption", "awaiting_rfo"], // awaiting_rfo: outage ended before validation could run (retrospective)
-  active: ["restoring"],
+  active: ["restoring", "awaiting_rfo"], // awaiting_rfo: closed manually by an administrator (close.ts)
   restoring: ["active", "awaiting_rfo", "resolved"],
   awaiting_rfo: ["resolved"],
   resolved: [],

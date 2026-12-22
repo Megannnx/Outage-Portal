@@ -54,6 +54,8 @@ export const SettingsSchema = z.object({
   netxmsManagedNetworksId: z.number().int().nullable().default(null),
   /** Who gets the daily port report. Not decided yet (17 Nov 2026) — the report is only shown in the portal until set. */
   netxmsReportRecipients: z.array(z.string().email()).default([]),
+  /** Site containers under Managed Networks that are never reported (21 Dec 2026: not reported to anyone). Matched by name, case-insensitive. */
+  netxmsReportExcludeSites: z.array(z.string().trim().min(1)).default(["FSN Networks", "GAIA Fibonacci"]),
   /** Telegram backup parser: regexes with named groups `object` and `state` (down|up words). */
   telegramPatterns: z.array(z.string()).default([
     "(?<object>[A-Z0-9][\\w .\\-/]+?)\\s+(?:is|went|changed to)\\s+(?<state>down|up|unreachable|offline|online)",
@@ -81,6 +83,7 @@ export async function getSettings(db: Tx): Promise<Settings> {
   return SettingsSchema.parse(merged);
 }
 
+/** Writes the given settings as they are. For changes made by a person use changePolicy (admin/policy.ts). */
 export async function updateSettings(db: Tx, patch: Partial<Settings>, userId: string | null) {
   const current = await getSettings(db);
   const next = SettingsSchema.parse({ ...current, ...patch });

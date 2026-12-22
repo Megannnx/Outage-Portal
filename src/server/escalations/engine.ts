@@ -118,9 +118,7 @@ export async function runEscalationSweep(db: DB) {
           });
           await tx.update(escalations).set({ notified: to }).where(eq(escalations.id, row.id));
           await addTimeline(tx, c.incidentId, "escalation", `Escalation L${rule.level}: ${TRIGGERS[trigger]} (${to.length} notified)`);
-          const alertKey = trigger === "cause_overdue" ? `cause_overdue:${c.incidentId}` : trigger === "dispatch_unacknowledged" ? `dispatch_unack:${c.subjectRef}` :
-            trigger === "rfo_overdue" ? `rfo_overdue:${c.incidentId}` : trigger === "technical_update_overdue" ? `tech_overdue:${c.incidentId}` : `esc:${trigger}:${c.incidentId}:${c.subjectRef}`;
-          await raiseAlert(tx, alertKey, rule.level >= 2 ? "critical" : "warning", c.message, c.incidentId);
+          await raiseAlert(tx, alertKeyFor(trigger, c.incidentId, c.subjectRef), rule.level >= 2 ? "critical" : "warning", c.message, c.incidentId);
         }
       }
       // Auto-resolve escalations whose condition has cleared.
@@ -128,8 +126,27 @@ export async function runEscalationSweep(db: DB) {
       for (const e of openEsc) {
         if (!live.has(`${e.incidentId}|${e.ruleId}|${e.subjectRef}`)) await tx.update(escalations).set({ resolvedAt: now }).where(eq(escalations.id, e.id));
       }
+      // …and the alerts they raised: an alert stays open only while its condition is still live.
+      const liveAlerts = new Set(conds.map((c) => alertKeyFor(trigger, c.incidentId, c.subjectRef)));
+      const prefix = ALERT_PREFIX[trigger];
+      const openAlerts = await tx.select({ key: alerts.key }).from(alerts).where(and(isNull(alerts.resolvedAt), sql`${alerts.key} like ${prefix + "%"}`));
+      for (const a of openAlerts) if (!liveAlerts.has(a.key)) await resolveAlert(tx, a.key);
     });
   }
+  // "No recipients configured" warnings for escalation e-mails whose escalation has been resolved.
+  await db.execute(sql`update system_alerts a set resolved_at = ${now.toISOString()}::timestamptz
+    where a.resolved_at is null and a.key like 'internal_no_recipients:esc:%'
+      and exists (select 1 from escalations e where e.resolved_at is not null and a.key = 'internal_no_recipients:esc:' || e.id::text)`);
+}
+
+const ALERT_PREFIX: Record<Trigger, string> = {
+  cause_overdue: "cause_overdue:", dispatch_unacknowledged: "dispatch_unack:", rfo_overdue: "rfo_overdue:", technical_update_overdue: "tech_overdue:",
+  dispatch_not_created: "esc:dispatch_not_created:", eta_passed: "esc:eta_passed:", communication_overdue: "esc:communication_overdue:", delivery_failed: "esc:delivery_failed:",
+};
+
+export function alertKeyFor(trigger: Trigger, incidentId: string, subjectRef: string): string {
+  return trigger === "cause_overdue" ? `cause_overdue:${incidentId}` : trigger === "dispatch_unacknowledged" ? `dispatch_unack:${subjectRef}` :
+    trigger === "rfo_overdue" ? `rfo_overdue:${incidentId}` : trigger === "technical_update_overdue" ? `tech_overdue:${incidentId}` : `esc:${trigger}:${incidentId}:${subjectRef}`;
 }
 
 /** Platform health: monitoring silence, stuck queues, dead jobs, bouncing ISPs. */
@@ -160,8 +177,23 @@ export async function runHealthSweep(db: DB) {
   const w = waiting.rows[0] as { n: number; oldest: string | null };
   if (process.env.CLIENT_API_URL == null && w.n > 0) await raiseAlert(db, "wave_not_collecting", "critical", `Wave has not collected ${w.n} resident notice(s) for over 5 minutes — residents are not being informed. Check Wave's connection to the portal.`);
   else await resolveAlert(db, "wave_not_collecting");
+  if (process.env.BACKUP_ALERTS === "true") await checkBackup(db);
   void alerts;
   await runRetention(db);
+}
+
+/** The backup service (deploy/backup.sh) records every attempt under "backup"; one good backup is due every 24 hours. */
+export const BACKUP_MAX_HOURS = 26;
+export async function checkBackup(db: DB, workerUptimeSec = process.uptime()) {
+  const [b] = await db.select().from(integrationHealth).where(eq(integrationHealth.key, "backup"));
+  const last = b?.lastSuccessAt ?? null;
+  const since = last ? `The last good backup was ${fmtDateTime(last)}.` : "There is no good backup on record.";
+  if (b && b.consecutiveErrors > 0)
+    await raiseAlert(db, "backup", "critical", `The database backup failed (${b.lastError ?? "no reason recorded"}). ${since} It is tried again every hour.`);
+  // Nothing recorded yet: give a fresh install or upgrade an hour to make its first backup.
+  else if (last ? minutesBetween(last, clock.now()) > BACKUP_MAX_HOURS * 60 : workerUptimeSec > 3600)
+    await raiseAlert(db, "backup", "critical", `The nightly database backup is not running. ${since} Check the backup service on the server.`);
+  else await resolveAlert(db, "backup");
 }
 
 /**

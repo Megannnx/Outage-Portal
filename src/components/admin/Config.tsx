@@ -117,7 +117,12 @@ export function Policies() {
   const kindOpts = [...(kinds?.kinds ?? []), ...(kinds?.templates.filter((t) => t.kind.startsWith("custom_")).map((t) => ({ kind: t.kind, label: t.kind })) ?? [])].map((k) => ({ value: k.kind, label: k.label }));
   async function save() {
     setErr(null); setOk(false);
-    try { await api("/api/admin/settings", { method: "PATCH", body: s }); setOk(true); reload(); } catch (e) { setErr((e as Error).message); }
+    if (!s || !data) return;
+    // Only what was changed here, with the value it replaces, so another administrator's change is never undone.
+    const changed = Object.keys(s).filter((k) => JSON.stringify(s[k]) !== JSON.stringify(data.settings[k]));
+    if (!changed.length) return setErr("Nothing was changed.");
+    const pick = (from: S) => Object.fromEntries(changed.map((k) => [k, from[k]]));
+    try { await api("/api/admin/settings", { method: "PATCH", body: { changes: pick(s), expected: pick(data.settings) } }); setOk(true); reload(); } catch (e) { setErr((e as Error).message); }
   }
   const num = (k: string, label: string, hint?: string) => <Field label={label} hint={hint}><input type="number" className={inputCls} value={s?.[k] ?? ""} onChange={(e) => setS({ ...s!, [k]: Number(e.target.value) })} /></Field>;
   return (
@@ -217,17 +222,52 @@ export function Users() {
       fields={[
         { key: "name", label: "Name", required: true }, { key: "email", label: "Email", required: true },
         { key: "role", label: "Role", type: "select", options: [{ value: "service_desk", label: "Service Desk" }, { value: "technical", label: "Technical / NOC" }, { value: "admin", label: "Administrator" }] },
-        { key: "password", label: "Password", type: "password", hint: "Minimum 12 characters. Leave blank to keep the current password." },
+        { key: "password", label: "Password", type: "password", hint: "Usually leave blank: use “Setup link” so the person chooses their own password. If you set one here, at least 12 characters." },
         { key: "active", label: "Active", type: "bool" }, { key: "resetMfa", label: "Reset two-factor (user re-enrols)", type: "bool", editOnly: true },
       ]}
       defaults={{ role: "service_desk", active: true } as any}
+      extraActions={(r: any, reload: () => void) => <>{r.active && <SetupLinkButton user={r} />}<RemoveUserButton user={r} onDone={reload} /></>}
       columns={[
-        { label: "User", render: (r: any) => <>{r.name} {active(r)}<div className="text-2xs text-ink-muted">{r.email}</div></> },
+        { label: "User", render: (r: any) => <>{r.name} {active(r)} {r.passwordSet === false && <Badge tone="amber">password not set</Badge>}<div className="text-2xs text-ink-muted">{r.email}</div></> },
         { label: "Role", render: (r: any) => r.role.replace("_", " ") },
         { label: "2FA", render: (r: any) => (r.mfaEnabled ? <Badge tone="green">on</Badge> : <Badge tone={r.role === "admin" ? "red" : "grey"}>off</Badge>) },
         { label: "Last sign-in", render: (r: any) => <span className="text-2xs">{dateTime(r.lastLoginAt)}</span> },
       ]} />
   );
+}
+
+/** Creates a one-time setup link and shows it to copy. The portal never emails it. */
+function SetupLinkButton({ user }: { user: { id: string; name: string; passwordSet?: boolean } }) {
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    const note = user.passwordSet === false ? "" : "\n\nThey already have a password: the link lets them choose a new one (the old one keeps working until they do).";
+    if (!confirm(`Create a setup link for ${user.name}? Any earlier link for them stops working.${note}`)) return;
+    setBusy(true);
+    try {
+      const r = await api<{ path: string; expiresAt: string }>("/api/admin/setup-links", { body: { userId: user.id } });
+      // A prompt box lets the link be selected and copied even on plain HTTP, where the clipboard API is unavailable.
+      prompt(`Setup link for ${user.name}: works once, expires ${dateTime(r.expiresAt)}. Copy it and send it to them yourself.`, `${location.origin}${r.path}`);
+    } catch (e) { alert((e as Error).message); }
+    setBusy(false);
+  }
+  return <Button size="sm" variant="ghost" disabled={busy} onClick={go}>Setup link</Button>;
+}
+
+/** Permanently removes a profile. The bin icon only deactivates, which can be undone. */
+function RemoveUserButton({ user, onDone }: { user: { id: string; name: string; email: string }; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    const typed = prompt(`Permanently remove ${user.name}? This cannot be undone.\n\nTheir email, password and two-factor are deleted and they can no longer sign in. Incidents, RFOs, dispatches and approvals linked to them are kept and still show their name.\n\nTo confirm, type their email address (${user.email}):`);
+    if (typed === null) return;
+    setBusy(true);
+    try {
+      const r = await api<{ name: string; stillEmailedBy: string[] }>("/api/admin/remove-user", { body: { userId: user.id, confirmEmail: typed } });
+      if (r.stillEmailedBy.length) alert(`${r.name} was removed, but ${user.email} still gets emails from:\n\n${r.stillEmailedBy.join("\n")}\n\nChange these under Policies & escalations or ISPs & contacts.`);
+      onDone();
+    } catch (e) { alert((e as Error).message); }
+    setBusy(false);
+  }
+  return <Button size="sm" variant="ghost" className="text-primary-bright" disabled={busy} onClick={go}>Remove</Button>;
 }
 
 export function System() {

@@ -43,17 +43,13 @@ See `.env.example` (every variable is commented). Secrets live only in `.env` (m
 * `GET /api/health` → `200 {"ok":true,"db":true,"worker":true}` or `503`. Point your uptime monitor (or NetXMS itself) at it. `worker:false` means timers and deliveries are not running.
 * In-app: header pill (Live / Worker down), alert bell, **Admin › System health** (integrations, queue, dead-letter jobs, unmatched monitoring objects, audit-chain verification).
 * Logs: `docker compose logs worker web` (structured `[worker]`, `[api]`, `[migrate]` prefixes). Ship them to your log platform.
-* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages.
+* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages, nightly backup failed or not running.
 
 ## 3. Backup & recovery
 
 * `backup` profile writes a nightly `pg_dump -Fc` to `./backups` and keeps 30 days. **Copy `./backups` off the host** (e.g. `rclone` to object storage) and keep `.env` (especially `APP_ENCRYPTION_KEY`) in your password vault.
-* Restore:
-  ```bash
-  docker compose stop web worker
-  docker compose exec -T db pg_restore -U portal -d portal --clean --if-exists < backups/portal-YYYYMMDDTHHMMSSZ.dump
-  docker compose up -d web worker
-  ```
+* Each backup is written as `*.dump.partial`, read back in full, and only then renamed to `*.dump`, so every `.dump` file is complete. A failed backup is tried again every hour. The portal raises a critical alert when a backup fails or none has succeeded for 26 hours, and **Admin › System health › Integrations** shows the last good one.
+* Restore: `sudo atec-portal restore backups/portal-YYYYMMDDTHHMMSSZ.dump`. It checks the file, backs up the current database, and restores all or nothing: if it fails, the database is left as it was. The watchdog stands back while it runs.
   On start the worker runs every overdue job immediately, so validations, 2-hour updates and retries catch up. Review **Operations** for anything that changed while the portal was down (NetXMS events during the outage are not replayed — check NetXMS for sites still down).
 * Test a restore quarterly into a scratch database.
 
@@ -71,7 +67,7 @@ See `.env.example` (every variable is commented). Secrets live only in `.env` (m
 
 **SMTP / client API failing (deliveries retrying)**
 1. **Admin › System health › Integrations** shows the last error.
-2. Fix credentials/connectivity; retries continue automatically (1, 3, 10, 30, 60 min). Messages that exhausted retries show as *failed* on the incident — they are not resent automatically; the next scheduled update goes out normally.
+2. Fix credentials/connectivity; retries continue automatically (1, 3, 10, 30, 60 min). A refused login, a daily sending limit or an unreachable server never counts against the recipient; *restored* and *final* messages then keep retrying hourly for about a day, internal and dispatch emails for about 4 hours. Messages that exhausted retries show as *failed* on the incident — they are not resent automatically; the next scheduled update goes out normally, and a failed final message has a *Send the final message again* button.
 3. If a critical update failed, re-trigger by entering a technical update or wait for the next cycle.
 
 **Dead-letter jobs**
@@ -90,7 +86,13 @@ Service Desk taps the correct cause. Unsent messages for the old cause are cance
 An administrator publishes the template (needs a second admin to approve). Until then the engine falls back down the chain (ultimately to the initial outage wording).
 
 **Incident open but site is actually up (missed UP event)**
-Send the UP from NetXMS (re-trigger) or post a test UP via the ingestion endpoint with the real timestamp; restoration flows normally.
+First check that the main router's alarm is gone in NetXMS: the portal ends the outage within a minute of that. If it still does not close, an administrator uses **Close outage manually** on the incident page.
+
+**Adding a user / someone forgot their password**
+In **Admin › Users**, add the person and leave *Password* blank: they show as *password not set* and cannot sign in. When ready, click **Setup link** on their row and send them the link yourself; the portal never emails it. The link works once, expires after 7 days, and a new link cancels the earlier one. They choose their own password, then sign in and set up two-factor if their role requires it. For a forgotten password, use the same button; their two-factor stays as it is (use *Reset two-factor* if they lost their phone).
+
+**Removing a user**
+In **Admin › Users**, the bin icon *deactivates* someone: they cannot sign in, and it can be undone. **Remove** is permanent: you confirm by typing their email address, and their email, password, two-factor, sessions and setup links are wiped. Incidents, RFOs, dispatches and approvals linked to them are kept and still show their name, and the append-only audit log keeps its past entries, including the email address. You cannot remove your own account. If their address is also typed into an alert rule or the contacts list, the portal tells you so you can change it there.
 
 **Key rotation**
 * Ingestion tokens: set a new value in `.env` and NetXMS, restart `web`.

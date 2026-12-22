@@ -19,7 +19,7 @@ import { enqueue, cancelJobs } from "../scheduler/jobs";
 import { addTimeline } from "./timeline";
 import { deriveStatus, recordTransition, assertTransition } from "./transitions";
 import {
-  createCommunications, scheduleNextUpdate, stopSchedule, deferScheduleTo, cancelUnsentCommunications,
+  createCommunications, scheduleNextUpdate, stopSchedule, deferScheduleTo, cancelUnsentCommunications, finaliseResolution,
 } from "../comms/engine";
 import type { NormalizedEvent } from "../ingestion/normalize";
 import { fmtDuration, fmtTime } from "../lib/time";
@@ -38,7 +38,7 @@ async function nextReference(tx: Tx, seq: "incident_reference_seq" | "group_refe
   return `${prefix}-${clock.now().getUTCFullYear()}-${String(n).padStart(6, "0")}`;
 }
 
-async function siteIsDown(tx: Tx, siteId: string): Promise<boolean> {
+export async function siteIsDown(tx: Tx, siteId: string): Promise<boolean> {
   const rows = await tx.select({ state: monitoredObjectState.state })
     .from(monitoredObjectState)
     .innerJoin(siteMonitoringIdentifiers, eq(siteMonitoringIdentifiers.id, monitoredObjectState.identifierId))
@@ -84,7 +84,7 @@ async function matchIdentifiers(tx: Tx, ev: NormalizedEvent) {
   return active.filter((m) => rank(m.identifier.matchType) === top).sort((a, b) => a.site.id.localeCompare(b.site.id));
 }
 
-async function setPhase(tx: Tx, inc: Incident, phase: Incident["phase"], patch: Partial<typeof incidents.$inferInsert>, reason: string, actorId: string | null = null) {
+export async function setPhase(tx: Tx, inc: Incident, phase: Incident["phase"], patch: Partial<typeof incidents.$inferInsert>, reason: string, actorId: string | null = null) {
   assertTransition(inc.phase, phase);
   const next = { ...inc, ...patch, phase } as Incident;
   const status = await deriveStatus(tx, next);
@@ -319,6 +319,7 @@ export async function runVerifyRestoration(db: DB, incidentId: string, upAt: str
       await createCommunications(tx, { incidentId: inc.id, requestedKind: "restored_awaiting_rfo", purpose: "restoration", idempotencyBase: `restored:${inc.id}` });
     } else {
       await createCommunications(tx, { incidentId: inc.id, requestedKind: "final_no_rfo", purpose: "final", idempotencyBase: `final:${inc.id}` });
+      await finaliseResolution(tx, inc.id); // nobody to send to: no delivery job will close it
     }
   });
 }
@@ -336,11 +337,15 @@ export async function periodicKind(tx: Tx, inc: Incident): Promise<string> {
   return "no_update";
 }
 
-/** Group lead = earliest open incident in the group; only it sends the combined ISP message. */
+/**
+ * Group lead = earliest active incident in the group; only it sends the ISP messages for the
+ * group. A member that is still validating or already restoring cannot lead: it sends no
+ * periodic update itself, so the other sites' ISPs would hear nothing.
+ */
 async function ispModeFor(tx: Tx, inc: Incident): Promise<"self" | "group" | "skip"> {
   if (!inc.groupId) return "self";
   const [lead] = await tx.select({ id: incidents.id }).from(incidents)
-    .where(and(eq(incidents.groupId, inc.groupId), inArray(incidents.phase, [...OPEN]))).orderBy(incidents.outageStartedAt, incidents.reference).limit(1);
+    .where(and(eq(incidents.groupId, inc.groupId), eq(incidents.phase, "active"))).orderBy(incidents.outageStartedAt, incidents.reference).limit(1);
   return lead?.id === inc.id ? "group" : "skip";
 }
 

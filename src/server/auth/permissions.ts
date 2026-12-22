@@ -6,6 +6,7 @@ export const PERMISSIONS = {
   "incident.technical_update": ["technical", "admin"],
   "incident.rfo": ["technical", "admin"],
   "incident.rfo_waive": ["admin"],
+  "incident.close": ["admin"],
   "dispatch.create": ["service_desk", "technical", "admin"],
   "dispatch.update": ["technical", "admin", "service_desk"],
   "correlation.decide": ["technical", "admin"],
