@@ -47,8 +47,8 @@ This is the network outage communications portal for ATEC's FSN and FMAS fibre n
 
 ## Still open before go-live (Dec 2026)
 
-- Users: second administrator, Service Desk and Technical users (all with two-factor); approve the pending templates.
-- ISP contacts loaded 21 Dec 2026 (generic NOC/support mailboxes only); Clear Access email still to come. Internal contacts (NOC, management, `DISPATCH_EMAILS`) still to add.
+- Users: 6 Service Desk and 5 Technical accounts created 22 Dec 2026 without passwords; Megan sends each a one-time setup link (Admin › Users › Setup link) only when she is ready. Approve the pending templates (JP).
+- ISP contacts loaded 21 Dec 2026 (generic NOC/support mailboxes only); Clear Access email still to come. Internal contacts set 22 Dec 2026: Tumelo is on the first "cause not confirmed" and "RFO overdue" escalations (on top of the roles), and `DISPATCH_EMAILS` is support@fibresuburb.co.za and desk@atec.co.za.
 - Wave: collector build, API key, resident test.
 - 37 sites have no NetXMS main router (no SR in NetXMS yet; the NOC is checking), so their outages are not detected.
 - Daily port report: recipients (shown in the portal only, not emailed). FSN Networks and GAIA Fibonacci are excluded (`netxmsReportExcludeSites`).

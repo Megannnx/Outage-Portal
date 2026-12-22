@@ -92,6 +92,9 @@ An administrator publishes the template (needs a second admin to approve). Until
 **Incident open but site is actually up (missed UP event)**
 Send the UP from NetXMS (re-trigger) or post a test UP via the ingestion endpoint with the real timestamp; restoration flows normally.
 
+**Adding a user / someone forgot their password**
+In **Admin › Users**, add the person and leave *Password* blank: they show as *password not set* and cannot sign in. When ready, click **Setup link** on their row and send them the link yourself; the portal never emails it. The link works once, expires after 7 days, and a new link cancels the earlier one. They choose their own password, then sign in and set up two-factor if their role requires it. For a forgotten password, use the same button; their two-factor stays as it is (use *Reset two-factor* if they lost their phone).
+
 **Key rotation**
 * Ingestion tokens: set a new value in `.env` and NetXMS, restart `web`.
 * `APP_ENCRYPTION_KEY`: rotation invalidates MFA secrets → users re-enrol (Admin › Users › Reset two-factor).

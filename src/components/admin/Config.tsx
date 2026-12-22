@@ -217,17 +217,35 @@ export function Users() {
       fields={[
         { key: "name", label: "Name", required: true }, { key: "email", label: "Email", required: true },
         { key: "role", label: "Role", type: "select", options: [{ value: "service_desk", label: "Service Desk" }, { value: "technical", label: "Technical / NOC" }, { value: "admin", label: "Administrator" }] },
-        { key: "password", label: "Password", type: "password", hint: "Minimum 12 characters. Leave blank to keep the current password." },
+        { key: "password", label: "Password", type: "password", hint: "Usually leave blank: use “Setup link” so the person chooses their own password. If you set one here, at least 12 characters." },
         { key: "active", label: "Active", type: "bool" }, { key: "resetMfa", label: "Reset two-factor (user re-enrols)", type: "bool", editOnly: true },
       ]}
       defaults={{ role: "service_desk", active: true } as any}
+      extraActions={(r: any) => r.active ? <SetupLinkButton user={r} /> : null}
       columns={[
-        { label: "User", render: (r: any) => <>{r.name} {active(r)}<div className="text-2xs text-ink-muted">{r.email}</div></> },
+        { label: "User", render: (r: any) => <>{r.name} {active(r)} {r.passwordSet === false && <Badge tone="amber">password not set</Badge>}<div className="text-2xs text-ink-muted">{r.email}</div></> },
         { label: "Role", render: (r: any) => r.role.replace("_", " ") },
         { label: "2FA", render: (r: any) => (r.mfaEnabled ? <Badge tone="green">on</Badge> : <Badge tone={r.role === "admin" ? "red" : "grey"}>off</Badge>) },
         { label: "Last sign-in", render: (r: any) => <span className="text-2xs">{dateTime(r.lastLoginAt)}</span> },
       ]} />
   );
+}
+
+/** Creates a one-time setup link and shows it to copy. The portal never emails it. */
+function SetupLinkButton({ user }: { user: { id: string; name: string; passwordSet?: boolean } }) {
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    const note = user.passwordSet === false ? "" : "\n\nThey already have a password: the link lets them choose a new one (the old one keeps working until they do).";
+    if (!confirm(`Create a setup link for ${user.name}? Any earlier link for them stops working.${note}`)) return;
+    setBusy(true);
+    try {
+      const r = await api<{ path: string; expiresAt: string }>("/api/admin/setup-links", { body: { userId: user.id } });
+      // A prompt box lets the link be selected and copied even on plain HTTP, where the clipboard API is unavailable.
+      prompt(`Setup link for ${user.name}: works once, expires ${dateTime(r.expiresAt)}. Copy it and send it to them yourself.`, `${location.origin}${r.path}`);
+    } catch (e) { alert((e as Error).message); }
+    setBusy(false);
+  }
+  return <Button size="sm" variant="ghost" disabled={busy} onClick={go}>Setup link</Button>;
 }
 
 export function System() {

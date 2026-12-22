@@ -10,6 +10,7 @@ import * as s from "../db/schema";
 import { audit, type Actor } from "../audit/audit";
 import { badRequest, conflict, notFound } from "../lib/errors";
 import { hashPassword } from "../auth/session";
+import { NO_PASSWORD } from "../auth/setup-links";
 import { TRIGGERS } from "../escalations/engine";
 import { KIND_MAP } from "../domain/catalog";
 import { assertNoPrivateTerms } from "../comms/privacy";
@@ -82,12 +83,13 @@ export const RESOURCES: Record<string, Resource> = {
   users: {
     table: s.users, order: asc(s.users.name), softDelete: true, label: (r) => r.email,
     schema: z.object({ email: z.string().trim().toLowerCase().email(), name: z.string().trim().min(2).max(100), role: z.enum(["service_desk", "technical", "admin"]), active: z.boolean().default(true), password: z.string().min(12).max(200).optional(), resetMfa: z.boolean().optional() }),
-    list: async (db) => (await db.select().from(s.users).orderBy(asc(s.users.name))).map(({ passwordHash, mfaSecretEnc, ...u }) => { void passwordHash; void mfaSecretEnc; return u; }),
+    list: async (db) => (await db.select().from(s.users).orderBy(asc(s.users.name))).map(({ passwordHash, mfaSecretEnc, ...u }) => { void mfaSecretEnc; return { ...u, passwordSet: passwordHash !== NO_PASSWORD }; }),
     beforeWrite: async (db, input, existing) => {
       const out: any = { ...input };
       delete out.password; delete out.resetMfa;
       if (input.password) out.passwordHash = await hashPassword(input.password);
-      else if (!existing) throw badRequest("Set an initial password (at least 12 characters)");
+      // No password: the person chooses one through a setup link (Admin › Users › Setup link).
+      else if (!existing) out.passwordHash = NO_PASSWORD;
       if (input.resetMfa) { out.mfaEnabled = false; out.mfaSecretEnc = null; }
       // A new password, a two-factor reset or deactivation signs the person out everywhere.
       if (existing && (input.password || input.resetMfa || input.active === false)) {
@@ -141,7 +143,10 @@ export async function updateResource(db: DB, actor: Actor, name: string, id: str
   const [existing] = await db.select().from(r.table).where(idWhere(r, id));
   if (!existing) throw notFound();
   let input: any = r.schema.partial().parse(body);
-  for (const k of Object.keys(input)) if (input[k] === undefined) delete input[k];
+  // Only fields that were actually sent: the schema fills in its defaults for missing ones,
+  // which would silently reset everything the caller did not mention.
+  const sent = new Set(Object.keys((body ?? {}) as object));
+  for (const k of Object.keys(input)) if (input[k] === undefined || !sent.has(k)) delete input[k];
   if (r.idCol === "key") delete input.key; // keys are referenced by history
   if (typeof input.publicDescription === "string") await assertNoPrivateTerms(db, input.publicDescription, "The client wording");
   if (r.beforeWrite) input = await r.beforeWrite(db, input, existing);

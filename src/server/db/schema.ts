@@ -90,6 +90,17 @@ export const users = pgTable("users", {
   createdAt: createdAt(),
 }, (t) => [uniqueIndex("users_email_uq").on(sql`lower(${t.email})`)]);
 
+/** One-time account setup links: the person chooses their own password. Only a hash of the token is stored. */
+export const userSetupTokens = pgTable("user_setup_tokens", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: ts("expires_at").notNull(),
+  usedAt: ts("used_at"),
+  createdBy: uuid("created_by").references(() => users.id),
+  createdAt: createdAt(),
+});
+
 export const sessions = pgTable("sessions", {
   id: id(),
   userId: uuid("user_id").notNull().references(() => users.id),
