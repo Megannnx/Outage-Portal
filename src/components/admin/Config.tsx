@@ -117,7 +117,12 @@ export function Policies() {
   const kindOpts = [...(kinds?.kinds ?? []), ...(kinds?.templates.filter((t) => t.kind.startsWith("custom_")).map((t) => ({ kind: t.kind, label: t.kind })) ?? [])].map((k) => ({ value: k.kind, label: k.label }));
   async function save() {
     setErr(null); setOk(false);
-    try { await api("/api/admin/settings", { method: "PATCH", body: s }); setOk(true); reload(); } catch (e) { setErr((e as Error).message); }
+    if (!s || !data) return;
+    // Only what was changed here, with the value it replaces, so another administrator's change is never undone.
+    const changed = Object.keys(s).filter((k) => JSON.stringify(s[k]) !== JSON.stringify(data.settings[k]));
+    if (!changed.length) return setErr("Nothing was changed.");
+    const pick = (from: S) => Object.fromEntries(changed.map((k) => [k, from[k]]));
+    try { await api("/api/admin/settings", { method: "PATCH", body: { changes: pick(s), expected: pick(data.settings) } }); setOk(true); reload(); } catch (e) { setErr((e as Error).message); }
   }
   const num = (k: string, label: string, hint?: string) => <Field label={label} hint={hint}><input type="number" className={inputCls} value={s?.[k] ?? ""} onChange={(e) => setS({ ...s!, [k]: Number(e.target.value) })} /></Field>;
   return (

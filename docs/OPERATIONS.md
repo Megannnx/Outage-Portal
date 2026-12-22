@@ -43,17 +43,13 @@ See `.env.example` (every variable is commented). Secrets live only in `.env` (m
 * `GET /api/health` → `200 {"ok":true,"db":true,"worker":true}` or `503`. Point your uptime monitor (or NetXMS itself) at it. `worker:false` means timers and deliveries are not running.
 * In-app: header pill (Live / Worker down), alert bell, **Admin › System health** (integrations, queue, dead-letter jobs, unmatched monitoring objects, audit-chain verification).
 * Logs: `docker compose logs worker web` (structured `[worker]`, `[api]`, `[migrate]` prefixes). Ship them to your log platform.
-* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages.
+* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages, nightly backup failed or not running.
 
 ## 3. Backup & recovery
 
 * `backup` profile writes a nightly `pg_dump -Fc` to `./backups` and keeps 30 days. **Copy `./backups` off the host** (e.g. `rclone` to object storage) and keep `.env` (especially `APP_ENCRYPTION_KEY`) in your password vault.
-* Restore:
-  ```bash
-  docker compose stop web worker
-  docker compose exec -T db pg_restore -U portal -d portal --clean --if-exists < backups/portal-YYYYMMDDTHHMMSSZ.dump
-  docker compose up -d web worker
-  ```
+* Each backup is written as `*.dump.partial`, read back in full, and only then renamed to `*.dump`, so every `.dump` file is complete. A failed backup is tried again every hour. The portal raises a critical alert when a backup fails or none has succeeded for 26 hours, and **Admin › System health › Integrations** shows the last good one.
+* Restore: `sudo atec-portal restore backups/portal-YYYYMMDDTHHMMSSZ.dump`. It checks the file, backs up the current database, and restores all or nothing: if it fails, the database is left as it was. The watchdog stands back while it runs.
   On start the worker runs every overdue job immediately, so validations, 2-hour updates and retries catch up. Review **Operations** for anything that changed while the portal was down (NetXMS events during the outage are not replayed — check NetXMS for sites still down).
 * Test a restore quarterly into a scratch database.
 

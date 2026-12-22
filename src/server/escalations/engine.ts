@@ -177,8 +177,23 @@ export async function runHealthSweep(db: DB) {
   const w = waiting.rows[0] as { n: number; oldest: string | null };
   if (process.env.CLIENT_API_URL == null && w.n > 0) await raiseAlert(db, "wave_not_collecting", "critical", `Wave has not collected ${w.n} resident notice(s) for over 5 minutes — residents are not being informed. Check Wave's connection to the portal.`);
   else await resolveAlert(db, "wave_not_collecting");
+  if (process.env.BACKUP_ALERTS === "true") await checkBackup(db);
   void alerts;
   await runRetention(db);
+}
+
+/** The backup service (deploy/backup.sh) records every attempt under "backup"; one good backup is due every 24 hours. */
+export const BACKUP_MAX_HOURS = 26;
+export async function checkBackup(db: DB, workerUptimeSec = process.uptime()) {
+  const [b] = await db.select().from(integrationHealth).where(eq(integrationHealth.key, "backup"));
+  const last = b?.lastSuccessAt ?? null;
+  const since = last ? `The last good backup was ${fmtDateTime(last)}.` : "There is no good backup on record.";
+  if (b && b.consecutiveErrors > 0)
+    await raiseAlert(db, "backup", "critical", `The database backup failed (${b.lastError ?? "no reason recorded"}). ${since} It is tried again every hour.`);
+  // Nothing recorded yet: give a fresh install or upgrade an hour to make its first backup.
+  else if (last ? minutesBetween(last, clock.now()) > BACKUP_MAX_HOURS * 60 : workerUptimeSec > 3600)
+    await raiseAlert(db, "backup", "critical", `The nightly database backup is not running. ${since} Check the backup service on the server.`);
+  else await resolveAlert(db, "backup");
 }
 
 /**

@@ -9,13 +9,17 @@ export function RfoPanel({ d, role, onDone }: { d: Detail; role: Role; onDone: (
   const [text, setText] = useState(""); const [ref, setRef] = useState(""); const [received, setReceived] = useState(toLocalInput(new Date().toISOString()));
   const [notes, setNotes] = useState("");
   const [preview, setPreview] = useState<{ kind: string | null; subject: string; body: string } | null>(null);
+  const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null); const [busy, setBusy] = useState(false);
   const [waive, setWaive] = useState(false); const [reason, setReason] = useState(""); const [sendFinal, setSendFinal] = useState(true);
   const now = useNow(60000);
   useEffect(() => {
-    if (text.trim().length < 10) { setPreview(null); return; }
-    const t = setTimeout(() => api(`/api/incidents/${i.id}/rfo-preview`, { body: { rfoText: text } }).then(setPreview).catch(() => {}), 350);
-    return () => clearTimeout(t);
+    if (text.trim().length < 10) { setPreview(null); setPreviewErr(null); return; }
+    let current = true; // an answer about earlier wording must not replace a newer one
+    const t = setTimeout(() => api(`/api/incidents/${i.id}/rfo-preview`, { body: { rfoText: text } })
+      .then((p) => { if (current) { setPreview(p); setPreviewErr(null); } })
+      .catch((e) => { if (current) { setPreview(null); setPreviewErr((e as Error).message); } }), 350);
+    return () => { current = false; clearTimeout(t); };
   }, [text, i.id]);
   if (role === "service_desk") return (
     <Card title="Reason for outage (RFO)"><div className="text-[13px]">{i.rfoStatus === "awaiting" ? `Awaiting RFO from Technical — outstanding ${duration((now - new Date(i.restorationConfirmedAt ?? i.updatedAt).getTime()) / 1000, true)}.` : `RFO ${i.rfoStatus}.`}</div></Card>
@@ -78,6 +82,7 @@ export function RfoPanel({ d, role, onDone }: { d: Detail; role: Role; onDone: (
         </div>
         <Field label="Internal notes (not sent)"><textarea className={inputCls} rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
         {preview && (preview.kind ? <MessagePreview label="Final message preview" subject={preview.subject} body={preview.body} /> : <ErrorNote error="No published 'Final RFO' template — ask an administrator to publish one." />)}
+        {previewErr && <ErrorNote error={`This RFO cannot be sent yet: ${previewErr}`} />}
         <ErrorNote error={err} />
         <Button variant="primary" size="lg" className="w-full" disabled={busy || text.trim().length < 10 || !preview?.kind} onClick={() => confirm("Send this RFO to all residents and ISPs of this site?") && submit()}>Send final RFO to residents & ISPs</Button>
         {role === "admin" && <Button variant="ghost" size="sm" onClick={() => setWaive(true)}>Close without RFO (administrator)…</Button>}

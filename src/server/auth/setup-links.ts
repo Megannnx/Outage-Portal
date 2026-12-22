@@ -9,7 +9,7 @@
  * works as a password reset for an existing account (two-factor is left as it is).
  */
 import { and, eq, gt, isNull } from "drizzle-orm";
-import type { DB } from "../db/client";
+import type { DB, Tx } from "../db/client";
 import { sessions, userSetupTokens, users } from "../db/schema";
 import { randomToken, sha256 } from "../lib/crypto";
 import { clock } from "../lib/clock";
@@ -23,6 +23,11 @@ export const NO_PASSWORD = "!setup-pending";
 
 const invalid = () => new AppError("invalid_link", "This setup link is not valid or has expired. Ask an administrator for a new one.", 400);
 
+/** Makes the person's unused links stop working. */
+export async function cancelSetupLinks(tx: Tx, userId: string) {
+  await tx.update(userSetupTokens).set({ usedAt: clock.now() }).where(and(eq(userSetupTokens.userId, userId), isNull(userSetupTokens.usedAt)));
+}
+
 /** Creates a new link for the user. Returns the path (the token is in the #fragment, so it never reaches server logs). */
 export async function createSetupLink(db: DB, actor: Actor, userId: string) {
   const [u] = await db.select().from(users).where(eq(users.id, userId));
@@ -31,7 +36,7 @@ export async function createSetupLink(db: DB, actor: Actor, userId: string) {
   const token = randomToken();
   const expiresAt = new Date(clock.now().getTime() + SETUP_LINK_DAYS * 86_400_000);
   await db.transaction(async (tx) => {
-    await tx.update(userSetupTokens).set({ usedAt: clock.now() }).where(and(eq(userSetupTokens.userId, u.id), isNull(userSetupTokens.usedAt)));
+    await cancelSetupLinks(tx, u.id);
     await tx.insert(userSetupTokens).values({ userId: u.id, tokenHash: sha256(token), expiresAt, createdBy: actor.id });
     await audit(tx, actor, "user.setup_link_created", "user", u.id, undefined, { email: u.email, expiresAt: expiresAt.toISOString() });
   });

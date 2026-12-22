@@ -10,7 +10,7 @@ import * as s from "../db/schema";
 import { audit, type Actor } from "../audit/audit";
 import { badRequest, conflict, notFound } from "../lib/errors";
 import { hashPassword } from "../auth/session";
-import { NO_PASSWORD } from "../auth/setup-links";
+import { NO_PASSWORD, cancelSetupLinks } from "../auth/setup-links";
 import { TRIGGERS } from "../escalations/engine";
 import { KIND_MAP } from "../domain/catalog";
 import { assertNoPrivateTerms } from "../comms/privacy";
@@ -19,6 +19,8 @@ import { assertNoOpenOutage } from "../incidents/open-outage";
 const kindRef = z.string().refine((k) => KIND_MAP.has(k) || /^custom_[a-z0-9_]{3,40}$/.test(k), "Unknown template kind");
 const uuid = z.string().uuid();
 const opt = <T extends z.ZodTypeAny>(t: T) => t.optional().nullable();
+/** An optional email address; an emptied form field means "none". */
+const optEmail = z.preprocess((v) => (typeof v === "string" && !v.trim() ? null : v), z.string().trim().email().nullish()).optional();
 
 interface Resource {
   table: any; schema: z.ZodObject<any>; order?: any; idCol?: string; softDelete?: boolean; label: (r: any) => string;
@@ -43,7 +45,7 @@ export const RESOURCES: Record<string, Resource> = {
   },
   providers: {
     table: s.backhaulProviders, order: asc(s.backhaulProviders.name), softDelete: true, label: (r) => r.name,
-    schema: z.object({ name: z.string().trim().min(2).max(100), publicName: z.string().trim().min(2).max(100), aliases: z.array(z.string().trim().min(2).max(60)).max(20).default([]), supportEmail: opt(z.string().email()), supportPhone: opt(z.string().max(40)), slaRestoreMinutes: opt(z.number().int().min(1).max(100000)), active: z.boolean().default(true) }),
+    schema: z.object({ name: z.string().trim().min(2).max(100), publicName: z.string().trim().min(2).max(100), aliases: z.array(z.string().trim().min(2).max(60)).max(20).default([]), supportEmail: optEmail, supportPhone: opt(z.string().max(40)), slaRestoreMinutes: opt(z.number().int().min(1).max(100000)), active: z.boolean().default(true) }),
   },
   isps: {
     table: s.isps, order: asc(s.isps.name), softDelete: true, label: (r) => r.name,
@@ -164,6 +166,8 @@ export async function updateResource(db: DB, actor: Actor, name: string, id: str
   const risky = monitoringChange(name, existing, input);
   const [row] = await db.transaction(async (tx) => {
     if (risky) await assertNoOpenOutage(tx, risky.siteId, risky.change);
+    // A setup link that is already out must not undo a new password, or stay with the old email address.
+    if (name === "users" && (input.passwordHash || input.active === false || (input.email && input.email !== (existing as any).email))) await cancelSetupLinks(tx, id);
     return (await tx.update(r.table).set(input).where(idWhere(r, id)).returning()) as any[];
   });
   await audit(db, actor, `${name}.updated`, name, id, redact(existing), redact(row));

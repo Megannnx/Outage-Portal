@@ -494,7 +494,7 @@ export async function previewCause(db: DB, incidentId: string, causeKey: string)
   const sel = await selectAndRender(db, cause.templateKind, "resident", vars);
   return {
     cause: { key: cause.key, label: cause.label, requiresDispatch: cause.requiresDispatch, assignsTechnical: cause.assignsTechnical },
-    willSendNow: inc.phase === "active", phase: inc.phase, siteName: site.name,
+    version: inc.version, willSendNow: inc.phase === "active", phase: inc.phase, siteName: site.name,
     kind: sel.kind, subject: sel.subject, body: sel.body,
   };
 }

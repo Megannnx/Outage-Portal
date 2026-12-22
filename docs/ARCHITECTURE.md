@@ -20,7 +20,7 @@ People only do four things: **confirm a cause**, **enter verified technical upda
 | Database | PostgreSQL 16 | Source of truth for incidents, schedules, communications, audit. Partial unique indexes and advisory locks give correctness guarantees cheaply. |
 | ORM / migrations | Drizzle + SQL migrations | Typed queries, plain SQL migrations reviewed in git. |
 | Job queue | **Postgres table + `FOR UPDATE SKIP LOCKED`** (not Redis) | Jobs commit atomically with the state change that created them. No "email scheduled for an incident that rolled back"; nothing lost if Redis restarts; one less system to run. Throughput needed is tiny (tens of jobs/min). |
-| Real-time | Server-Sent Events change feed | Works through proxies, no extra infra; clients refetch on change. |
+| Real-time | Each tab asks `/api/changes` every 3 s (15 s in the background) and refetches on change | Short requests: over plain HTTP a browser allows six connections per server for all tabs together, so one open stream per tab froze the portal. |
 | Email | SMTP (nodemailer) for ISPs + internal; HTTPS adapter for the client-base API | As specified by ATEC. Individual sends only. |
 | AI (optional) | Anthropic API, forced tool-call schema, verbatim-evidence check | Cross-checks deterministic extraction; never writes customer text. Portal is fully functional without it. |
 | Deploy | Docker Compose (db, migrate, web, worker×2, optional Caddy TLS, bounces, backup) | Self-hosted as requested. |

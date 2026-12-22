@@ -83,6 +83,7 @@ export async function getSettings(db: Tx): Promise<Settings> {
   return SettingsSchema.parse(merged);
 }
 
+/** Writes the given settings as they are. For changes made by a person use changePolicy (admin/policy.ts). */
 export async function updateSettings(db: Tx, patch: Partial<Settings>, userId: string | null) {
   const current = await getSettings(db);
   const next = SettingsSchema.parse({ ...current, ...patch });

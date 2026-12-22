@@ -40,6 +40,11 @@ Placeholders insert **verified** facts: `{{site_name}} {{estate_name}} {{inciden
 
 Wording also comes from three admin vocabularies flagged *customer-facing*: cause option "customer wording", fault "customer wording", provider "name used in messages". Treat changes there like template changes.
 
+## Saving policies and users
+
+* **Save policy** saves only the fields you changed. If another administrator changed the same field after you opened the page, nothing is saved and the message names the field: reload the page and make your change again.
+* Changing someone's email or password, or deactivating them, also cancels any setup link they have not used yet. Create a new one if they still need it.
+
 ## Exceptional workflows
 
 * **Close without RFO** (incident page, administrators only): requires a written reason; recorded in the audit log; optionally sends the approved *resolved (no RFO)* message.
