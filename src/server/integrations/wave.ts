@@ -22,6 +22,7 @@ import { addTimeline } from "../incidents/timeline";
 import { kindDef } from "../domain/catalog";
 import { deliveryMode } from "../comms/adapters";
 import { getSettings, residentLockReason } from "../domain/settings";
+import { finaliseResolution } from "../comms/engine";
 import { smsText } from "../comms/adapters/client-api";
 
 export const LEASE_SECONDS = 300;
@@ -160,6 +161,7 @@ async function finalize(tx: Tx, communicationId: string, cancelReason = "Link re
   else await resolveAlert(tx, `delivery_failed:${c.id}`);
   if (ok && c.purpose === "initial")
     await tx.update(incidents).set({ firstCommAt: sql`coalesce(${incidents.firstCommAt}, ${now.toISOString()}::timestamptz)` }).where(eq(incidents.id, c.incidentId));
+  if (c.purpose === "final") await finaliseResolution(tx, c.incidentId);
 }
 
 /** Sites Wave needs to map to its estates. */

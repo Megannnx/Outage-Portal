@@ -14,6 +14,7 @@ import { NO_PASSWORD } from "../auth/setup-links";
 import { TRIGGERS } from "../escalations/engine";
 import { KIND_MAP } from "../domain/catalog";
 import { assertNoPrivateTerms } from "../comms/privacy";
+import { assertNoOpenOutage } from "../incidents/open-outage";
 
 const kindRef = z.string().refine((k) => KIND_MAP.has(k) || /^custom_[a-z0-9_]{3,40}$/.test(k), "Unknown template kind");
 const uuid = z.string().uuid();
@@ -137,6 +138,16 @@ function idWhere(r: Resource, id: string) {
   return eq(r.table.id, id);
 }
 
+/** A change that would stop the portal from noticing the end of an outage: which site, and what is being done. */
+function monitoringChange(name: string, existing: any, input: any | null): { siteId: string; change: string } | null {
+  if (name === "sites" && existing.active && (!input || input.active === false)) return { siteId: existing.id, change: "switching the site off" };
+  if (name === "identifiers" && existing.critical) {
+    if (!input) return { siteId: existing.siteId, change: "removing its main router" };
+    if (["siteId", "source", "matchType", "value", "critical"].some((k) => k in input && input[k] !== existing[k])) return { siteId: existing.siteId, change: "changing its main router" };
+  }
+  return null;
+}
+
 export async function updateResource(db: DB, actor: Actor, name: string, id: string, body: unknown) {
   const r = RESOURCES[name];
   if (!r) throw notFound("Unknown resource");
@@ -150,7 +161,11 @@ export async function updateResource(db: DB, actor: Actor, name: string, id: str
   if (r.idCol === "key") delete input.key; // keys are referenced by history
   if (typeof input.publicDescription === "string") await assertNoPrivateTerms(db, input.publicDescription, "The client wording");
   if (r.beforeWrite) input = await r.beforeWrite(db, input, existing);
-  const [row] = (await db.update(r.table).set(input).where(idWhere(r, id)).returning()) as any[];
+  const risky = monitoringChange(name, existing, input);
+  const [row] = await db.transaction(async (tx) => {
+    if (risky) await assertNoOpenOutage(tx, risky.siteId, risky.change);
+    return (await tx.update(r.table).set(input).where(idWhere(r, id)).returning()) as any[];
+  });
   await audit(db, actor, `${name}.updated`, name, id, redact(existing), redact(row));
   return redact(row);
 }
@@ -160,12 +175,13 @@ export async function deleteResource(db: DB, actor: Actor, name: string, id: str
   if (!r) throw notFound("Unknown resource");
   const [existing] = await db.select().from(r.table).where(idWhere(r, id));
   if (!existing) throw notFound();
-  if (r.softDelete) {
-    if (name === "users") return updateResource(db, actor, name, id, { active: false });
-    await db.update(r.table).set({ active: false }).where(idWhere(r, id));
-  } else {
-    await db.delete(r.table).where(idWhere(r, id));
-  }
+  if (name === "users") return updateResource(db, actor, name, id, { active: false });
+  const risky = monitoringChange(name, existing, null);
+  await db.transaction(async (tx) => {
+    if (risky) await assertNoOpenOutage(tx, risky.siteId, risky.change);
+    if (r.softDelete) await tx.update(r.table).set({ active: false }).where(idWhere(r, id));
+    else await tx.delete(r.table).where(idWhere(r, id));
+  });
   await audit(db, actor, `${name}.${r.softDelete ? "deactivated" : "deleted"}`, name, id, redact(existing), null);
   return { ok: true };
 }

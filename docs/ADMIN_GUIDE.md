@@ -43,8 +43,11 @@ Wording also comes from three admin vocabularies flagged *customer-facing*: caus
 ## Exceptional workflows
 
 * **Close without RFO** (incident page, administrators only): requires a written reason; recorded in the audit log; optionally sends the approved *resolved (no RFO)* message.
+* **Final message could not be delivered** (incident page): if every ISP address failed, the incident stays open and shows *Send the final message again* (uses the contacts as they are now). Administrators can also close it without sending.
+* **Close outage manually** (incident page, administrators only): for an outage NetXMS can no longer end by itself. Needs the time service was restored and a reason; refused while NetXMS still reports the main router as down.
+* **Changes during an outage**: while a site is down it cannot be switched off and its router link cannot be changed or removed, also not through the sites spreadsheet. Everything else can be edited as usual.
 * **Sites that never need an RFO**: untick *RFO required* on the site; restoration sends the final message directly.
-* **Related outages**: when several sites on the same upstream POP or circuit fail together the portal suggests linking them. Technical accepts with one click; a single technical update then applies to all of them and each ISP gets one combined message.
+* **Related outages**: when several sites on the same upstream POP or circuit fail together the portal suggests linking them. Technical accepts with one click; a single technical update then applies to all of them and each ISP gets one combined message, naming only the affected sites that ISP serves. No special wording is needed in the templates.
 
 ## Reports
 

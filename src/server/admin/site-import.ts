@@ -13,6 +13,7 @@ import type { DB } from "../db/client";
 import { backhaulProviders, isps, recipients, siteIsps, siteMonitoringIdentifiers, sites } from "../db/schema";
 import { audit, type Actor } from "../audit/audit";
 import { badRequest } from "../lib/errors";
+import { assertNoOpenOutage, openOutages } from "../incidents/open-outage";
 
 const COLS = [
   "Network", "Province", "Site code", "Site name", "NetXMS device (critical)", "NetXMS object ID", "Backhaul provider",
@@ -101,10 +102,14 @@ export async function importSitesWorkbook(db: DB, actor: Actor, file: Buffer, ap
   const existing = await db.select().from(sites);
   const provs = await db.select().from(backhaulProviders);
   const ispRows = await db.select().from(isps);
+  const idRows = await db.select().from(siteMonitoringIdentifiers);
+  const linkRows = await db.select().from(siteIsps);
+  const open = await openOutages(db);
   const result: ImportResult = { applied: false, changes: [], errors: [], warnings: [], contacts: { added: 0, skipped: 0 } };
   const usedCodes = new Map(existing.map((s) => [s.code, s.id]));
 
-  type Plan = { row: number; siteId: string | null; patch: Partial<typeof sites.$inferInsert>; providerName?: string; objectId?: string; device?: string; ip?: string; ispNames?: string[] };
+  type Plan = { row: number; siteId: string | null; patch: Partial<typeof sites.$inferInsert>; providerName?: string; objectId?: string; device?: string; ip?: string; ispNames?: string[];
+    relabel?: { id: string; label: string }; /** An existing router link or headend IP is taken away. */ replacesMonitoring?: boolean };
   const plans: Plan[] = [];
   const cell = (r: ExcelJS.Row, k: (typeof COLS)[number]) => (C[k] ? str(r.getCell(C[k]).value) : "");
 
@@ -149,15 +154,34 @@ export async function importSitesWorkbook(db: DB, actor: Actor, file: Buffer, ap
       if (!p || p.id !== site?.backhaulProviderId) { plan.providerName = p?.name ?? prov; changes.push(p ? "backhaul provider" : `backhaul provider (new: ${prov})`); }
     }
     const oid = cell(r, "NetXMS object ID").replace(/\.0$/, "");
-    if (oid) { if (!/^\d+(\/[\w.\-:]+)?$/.test(oid)) result.errors.push({ row: n, message: `NetXMS object ID "${oid}" should be a number` }); else { plan.objectId = oid; changes.push("NetXMS object ID"); } }
-    const dev = cell(r, "NetXMS device (critical)"); if (dev) { plan.device = dev; if (!oid) changes.push("NetXMS device name"); }
-    const ip = cell(r, "Headend IP");
-    if (ip) {
-      if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) result.errors.push({ row: n, message: `Headend IP "${ip}" is not a valid IPv4 address` });
-      else { plan.ip = ip; changes.push(`headend IP ${ip}`); }
+    // The download fills these cells in, so only a value that really differs is a change. Re-creating an
+    // unchanged router link would erase the portal's record that the site is down.
+    const own = site ? idRows.filter((i) => i.siteId === site.id && i.critical) : [];
+    const linked = own.find((i) => i.matchType === "object_id" && i.value === oid);
+    if (oid && !linked) {
+      if (!/^\d+(\/[\w.\-:]+)?$/.test(oid)) result.errors.push({ row: n, message: `NetXMS object ID "${oid}" should be a number` });
+      else { plan.objectId = oid; changes.push("NetXMS object ID"); if (own.some((i) => i.matchType === "object_id")) plan.replacesMonitoring = true; }
     }
+    const dev = cell(r, "NetXMS device (critical)");
+    if (dev && plan.objectId) plan.device = dev;
+    else if (dev && !own.some((i) => i.label === dev || (i.matchType !== "object_id" && i.value === dev))) {
+      if (linked) plan.relabel = { id: linked.id, label: dev }; else plan.device = dev;
+      changes.push("NetXMS device name");
+    }
+    const ip = cell(r, "Headend IP");
+    if (ip && !own.some((i) => i.matchType === "ip" && i.value === ip)) {
+      if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) result.errors.push({ row: n, message: `Headend IP "${ip}" is not a valid IPv4 address` });
+      else { plan.ip = ip; changes.push(`headend IP ${ip}`); if (own.some((i) => i.matchType === "ip")) plan.replacesMonitoring = true; }
+    }
+    if (site && plan.replacesMonitoring && open.has(site.id))
+      result.errors.push({ row: n, message: `${label} has an open outage (${open.get(site.id)}): its NetXMS details can only be changed once it is restored` });
     const ispCell = cell(r, "ISPs on this site");
-    if (ispCell) { plan.ispNames = ispCell.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean); changes.push(`ISPs: ${plan.ispNames.join(", ")}`); }
+    if (ispCell) {
+      const wanted = ispCell.split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
+      const key = (xs: string[]) => [...new Set(xs.map((x) => x.toLowerCase()))].sort().join("|");
+      const current = site ? linkRows.filter((l) => l.siteId === site.id).map((l) => ispRows.find((x) => x.id === l.ispId)?.name ?? "") : [];
+      if (key(wanted) !== key(current)) { plan.ispNames = wanted; changes.push(`ISPs: ${wanted.join(", ")}`); }
+    }
     plans.push(plan);
     if (changes.length) result.changes.push({ row: n, site: label, action: !site ? "create" : patch.code ? "rename" : "update", changes });
   });
@@ -187,6 +211,9 @@ export async function importSitesWorkbook(db: DB, actor: Actor, file: Buffer, ap
       const id = row?.id ?? (await tx.select().from(isps).where(eq(isps.name, name)))[0].id;
       ispByName.set(k, id); return id;
     };
+    // Same lock order as event processing (by site id), and checked again now that the sites are locked.
+    for (const id of plans.filter((p) => p.siteId && p.replacesMonitoring).map((p) => p.siteId!).sort((a, b) => a.localeCompare(b)))
+      await assertNoOpenOutage(tx, id, "changing its NetXMS details");
     for (const p of plans) {
       if (p.providerName) {
         let prov = provs.find((x) => x.name === p.providerName);
@@ -204,6 +231,7 @@ export async function importSitesWorkbook(db: DB, actor: Actor, file: Buffer, ap
         await tx.insert(siteMonitoringIdentifiers).values({ siteId, source: "any", matchType: "name_exact", value: p.device, critical: true, label: "From spreadsheet" })
           .onConflictDoUpdate({ target: [siteMonitoringIdentifiers.siteId, siteMonitoringIdentifiers.source, siteMonitoringIdentifiers.matchType, siteMonitoringIdentifiers.value], set: { critical: true } });
       }
+      if (p.relabel) await tx.update(siteMonitoringIdentifiers).set({ label: p.relabel.label }).where(eq(siteMonitoringIdentifiers.id, p.relabel.id));
       if (p.ip) {
         await tx.delete(siteMonitoringIdentifiers).where(and(eq(siteMonitoringIdentifiers.siteId, siteId), eq(siteMonitoringIdentifiers.matchType, "ip")));
         await tx.insert(siteMonitoringIdentifiers).values({ siteId, source: "netxms", matchType: "ip", value: p.ip, critical: true, label: "Headend IP" })

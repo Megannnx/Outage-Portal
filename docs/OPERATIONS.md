@@ -71,7 +71,7 @@ See `.env.example` (every variable is commented). Secrets live only in `.env` (m
 
 **SMTP / client API failing (deliveries retrying)**
 1. **Admin › System health › Integrations** shows the last error.
-2. Fix credentials/connectivity; retries continue automatically (1, 3, 10, 30, 60 min). Messages that exhausted retries show as *failed* on the incident — they are not resent automatically; the next scheduled update goes out normally.
+2. Fix credentials/connectivity; retries continue automatically (1, 3, 10, 30, 60 min). A refused login, a daily sending limit or an unreachable server never counts against the recipient; *restored* and *final* messages then keep retrying hourly for about a day, internal and dispatch emails for about 4 hours. Messages that exhausted retries show as *failed* on the incident — they are not resent automatically; the next scheduled update goes out normally, and a failed final message has a *Send the final message again* button.
 3. If a critical update failed, re-trigger by entering a technical update or wait for the next cycle.
 
 **Dead-letter jobs**
@@ -90,7 +90,7 @@ Service Desk taps the correct cause. Unsent messages for the old cause are cance
 An administrator publishes the template (needs a second admin to approve). Until then the engine falls back down the chain (ultimately to the initial outage wording).
 
 **Incident open but site is actually up (missed UP event)**
-Send the UP from NetXMS (re-trigger) or post a test UP via the ingestion endpoint with the real timestamp; restoration flows normally.
+First check that the main router's alarm is gone in NetXMS: the portal ends the outage within a minute of that. If it still does not close, an administrator uses **Close outage manually** on the incident page.
 
 **Adding a user / someone forgot their password**
 In **Admin › Users**, add the person and leave *Password* blank: they show as *password not set* and cannot sign in. When ready, click **Setup link** on their row and send them the link yourself; the portal never emails it. The link works once, expires after 7 days, and a new link cancels the earlier one. They choose their own password, then sign in and set up two-factor if their role requires it. For a forgotten password, use the same button; their two-factor stays as it is (use *Reset two-factor* if they lost their phone).

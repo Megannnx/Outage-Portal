@@ -10,6 +10,7 @@ import { RfoPanel } from "./RfoPanel";
 import { Timeline } from "./Timeline";
 import { CommsPanel } from "./CommsPanel";
 import { GroupPanel } from "./GroupPanel";
+import { CloseOutage } from "./CloseOutage";
 import { Activity, Wifi, WifiOff } from "lucide-react";
 
 export function IncidentWorkspace({ id, role, onSelect }: { id: string; role: Role; onSelect: (id: string) => void }) {
@@ -65,6 +66,7 @@ export function IncidentWorkspace({ id, role, onSelect }: { id: string; role: Ro
               {data.related && <><Dt>Repeat of</Dt><dd><button className="font-mono text-primary-bright underline" onClick={() => onSelect(data.related!.id)}>{data.related.reference}</button></dd></>}
               {i.retrospective && <><Dt>Note</Dt><dd className="text-warning">Processed after the outage ended — no customer messages were sent</dd></>}
             </dl>
+            {role === "admin" && open && <div className="mt-2"><CloseOutage d={data} onDone={reload} /></div>}
           </Card>
           <Card title="Site">
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[13px]">

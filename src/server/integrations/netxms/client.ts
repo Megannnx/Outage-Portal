@@ -165,7 +165,9 @@ export class NetxmsClient {
    */
   async alarms(): Promise<NxAlarm[]> {
     const raw = await this.request<unknown>("GET", "/v1/alarms");
-    const list = Array.isArray(raw) ? raw : ((raw as any)?.alarms ?? []);
+    const list = Array.isArray(raw) ? raw : (raw as any)?.alarms;
+    // An empty or unknown reply is not "no alarms": that would mark every down site as restored.
+    if (!Array.isArray(list)) throw new AppError("netxms_error", "NetXMS API GET /v1/alarms returned no alarm list (empty or unexpected reply)", 502);
     return (list as any[]).map(parseAlarm);
   }
 

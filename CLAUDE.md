@@ -35,7 +35,7 @@ This is the network outage communications portal for ATEC's FSN and FMAS fibre n
 
 ## Rules: do not break these
 
-1. **Never name a backhaul provider, alias, Connexifi or circuit ID in anything sent to clients.** `src/server/comms/privacy.ts` enforces this, including on the final rendered message. There is deliberately no provider placeholder.
+1. **Never name a backhaul provider, alias, Connexifi or circuit ID in anything sent to clients.** `src/server/comms/privacy.ts` enforces this (circuit IDs come from each site's *Circuit / reference*), including on the final rendered message. There is deliberately no provider placeholder.
 2. **Resident safety lock (`settings.residentDelivery`):** `off`, then `test` (test account codes only), then `live`. Nothing may reach residents while it is `off`; the lock is re-checked at send time.
 3. **Template wording is frozen once submitted,** and a database trigger enforces it. To change wording, create a new version, then submit it; it must be approved by an administrator who did not write, edit or submit it.
 4. **`audit_logs` and `technical_updates` are append-only** (triggers), and the audit log is hash-chained.
