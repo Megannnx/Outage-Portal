@@ -221,7 +221,7 @@ export function Users() {
         { key: "active", label: "Active", type: "bool" }, { key: "resetMfa", label: "Reset two-factor (user re-enrols)", type: "bool", editOnly: true },
       ]}
       defaults={{ role: "service_desk", active: true } as any}
-      extraActions={(r: any) => r.active ? <SetupLinkButton user={r} /> : null}
+      extraActions={(r: any, reload: () => void) => <>{r.active && <SetupLinkButton user={r} />}<RemoveUserButton user={r} onDone={reload} /></>}
       columns={[
         { label: "User", render: (r: any) => <>{r.name} {active(r)} {r.passwordSet === false && <Badge tone="amber">password not set</Badge>}<div className="text-2xs text-ink-muted">{r.email}</div></> },
         { label: "Role", render: (r: any) => r.role.replace("_", " ") },
@@ -246,6 +246,23 @@ function SetupLinkButton({ user }: { user: { id: string; name: string; passwordS
     setBusy(false);
   }
   return <Button size="sm" variant="ghost" disabled={busy} onClick={go}>Setup link</Button>;
+}
+
+/** Permanently removes a profile. The bin icon only deactivates, which can be undone. */
+function RemoveUserButton({ user, onDone }: { user: { id: string; name: string; email: string }; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    const typed = prompt(`Permanently remove ${user.name}? This cannot be undone.\n\nTheir email, password and two-factor are deleted and they can no longer sign in. Incidents, RFOs, dispatches and approvals linked to them are kept and still show their name.\n\nTo confirm, type their email address (${user.email}):`);
+    if (typed === null) return;
+    setBusy(true);
+    try {
+      const r = await api<{ name: string; stillEmailedBy: string[] }>("/api/admin/remove-user", { body: { userId: user.id, confirmEmail: typed } });
+      if (r.stillEmailedBy.length) alert(`${r.name} was removed, but ${user.email} still gets emails from:\n\n${r.stillEmailedBy.join("\n")}\n\nChange these under Policies & escalations or ISPs & contacts.`);
+      onDone();
+    } catch (e) { alert((e as Error).message); }
+    setBusy(false);
+  }
+  return <Button size="sm" variant="ghost" className="text-primary-bright" disabled={busy} onClick={go}>Remove</Button>;
 }
 
 export function System() {

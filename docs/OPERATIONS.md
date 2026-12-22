@@ -95,6 +95,9 @@ Send the UP from NetXMS (re-trigger) or post a test UP via the ingestion endpoin
 **Adding a user / someone forgot their password**
 In **Admin › Users**, add the person and leave *Password* blank: they show as *password not set* and cannot sign in. When ready, click **Setup link** on their row and send them the link yourself; the portal never emails it. The link works once, expires after 7 days, and a new link cancels the earlier one. They choose their own password, then sign in and set up two-factor if their role requires it. For a forgotten password, use the same button; their two-factor stays as it is (use *Reset two-factor* if they lost their phone).
 
+**Removing a user**
+In **Admin › Users**, the bin icon *deactivates* someone: they cannot sign in, and it can be undone. **Remove** is permanent: you confirm by typing their email address, and their email, password, two-factor, sessions and setup links are wiped. Incidents, RFOs, dispatches and approvals linked to them are kept and still show their name, and the append-only audit log keeps its past entries, including the email address. You cannot remove your own account. If their address is also typed into an alert rule or the contacts list, the portal tells you so you can change it there.
+
 **Key rotation**
 * Ingestion tokens: set a new value in `.env` and NetXMS, restart `web`.
 * `APP_ENCRYPTION_KEY`: rotation invalidates MFA secrets → users re-enrol (Admin › Users › Reset two-factor).

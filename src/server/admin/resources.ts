@@ -83,7 +83,7 @@ export const RESOURCES: Record<string, Resource> = {
   users: {
     table: s.users, order: asc(s.users.name), softDelete: true, label: (r) => r.email,
     schema: z.object({ email: z.string().trim().toLowerCase().email(), name: z.string().trim().min(2).max(100), role: z.enum(["service_desk", "technical", "admin"]), active: z.boolean().default(true), password: z.string().min(12).max(200).optional(), resetMfa: z.boolean().optional() }),
-    list: async (db) => (await db.select().from(s.users).orderBy(asc(s.users.name))).map(({ passwordHash, mfaSecretEnc, ...u }) => { void mfaSecretEnc; return { ...u, passwordSet: passwordHash !== NO_PASSWORD }; }),
+    list: async (db) => (await db.select().from(s.users).where(isNull(s.users.removedAt)).orderBy(asc(s.users.name))).map(({ passwordHash, mfaSecretEnc, ...u }) => { void mfaSecretEnc; return { ...u, passwordSet: passwordHash !== NO_PASSWORD }; }),
     beforeWrite: async (db, input, existing) => {
       const out: any = { ...input };
       delete out.password; delete out.resetMfa;
@@ -141,7 +141,7 @@ export async function updateResource(db: DB, actor: Actor, name: string, id: str
   const r = RESOURCES[name];
   if (!r) throw notFound("Unknown resource");
   const [existing] = await db.select().from(r.table).where(idWhere(r, id));
-  if (!existing) throw notFound();
+  if (!existing || (existing as any).removedAt) throw notFound(); // permanently removed users stay removed
   let input: any = r.schema.partial().parse(body);
   // Only fields that were actually sent: the schema fills in its defaults for missing ones,
   // which would silently reset everything the caller did not mention.

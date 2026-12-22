@@ -26,7 +26,7 @@ const invalid = () => new AppError("invalid_link", "This setup link is not valid
 /** Creates a new link for the user. Returns the path (the token is in the #fragment, so it never reaches server logs). */
 export async function createSetupLink(db: DB, actor: Actor, userId: string) {
   const [u] = await db.select().from(users).where(eq(users.id, userId));
-  if (!u) throw notFound("User not found");
+  if (!u || u.removedAt) throw notFound("User not found");
   if (!u.active) throw badRequest("This user is deactivated. Activate them first.");
   const token = randomToken();
   const expiresAt = new Date(clock.now().getTime() + SETUP_LINK_DAYS * 86_400_000);

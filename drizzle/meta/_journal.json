@@ -57,6 +57,13 @@
       "when": 1797811200000,
       "tag": "0007_user_setup_links",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797897600000,
+      "tag": "0008_remove_users",
+      "breakpoints": true
     }
   ]
 }
