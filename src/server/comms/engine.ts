@@ -233,7 +233,7 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
       lockedReason = settings.residentDelivery === "test" ? "Resident test mode — real residents are not contacted" : "Resident sending is locked until go-live (Admin › Settings)";
       planned = planned.map((p) => ({ ...p, suppressed: p.suppressed ?? lockedReason }));
       if (settings.residentDelivery === "test")
-        for (const code of settings.residentTestAccounts) planned.push({ channel: "client_api", address: `account:${code}`, recipientId: null, ispId: null, suppressed: null });
+        for (const code of new Set(settings.residentTestAccounts)) planned.push({ channel: "client_api", address: `account:${code}`, recipientId: null, ispId: null, suppressed: null });
     }
     if (planned.length) {
       await db.insert(communicationDeliveries).values(planned.map((p) => ({
@@ -259,17 +259,41 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
   return created;
 }
 
-/** Cancel queued outage messages that nobody has received yet (cause corrections, restoration). */
+/**
+ * Part of an outage message has gone out and the rest is now out of date (link restored, cause
+ * corrected): stop the copies still waiting, so nobody reads "still down" after "restored".
+ * Copies being sent at this moment are left to finish.
+ */
+async function stopRemainingCopies(db: Tx, c: typeof communications.$inferSelect, ds: (typeof communicationDeliveries.$inferSelect)[], waiting: string[], reason: string) {
+  if (!waiting.length) return;
+  const now = clock.now();
+  await db.update(communicationDeliveries).set({ status: "cancelled", error: reason, updatedAt: now }).where(inArray(communicationDeliveries.id, waiting));
+  await resolveAlert(db, `delivery_retry:${c.id}`);
+  await addTimeline(db, c.incidentId, "communication", `Stopped ${waiting.length} waiting ${waiting.length === 1 ? "copy" : "copies"} of "${kindDef(c.kind).label}" to ${c.audience === "isp" ? "ISPs" : "residents"}: ${reason}`, null, { communicationId: c.id });
+  const rest = ds.filter((d) => !waiting.includes(d.id));
+  if (rest.some((d) => d.status === "sending")) return; // whoever is sending it settles the message
+  const failed = rest.filter((d) => ["failed", "bounced"].includes(d.status)).length;
+  await db.update(communications).set({ status: failed ? "partially_failed" : "sent", sentAt: c.sentAt ?? now }).where(eq(communications.id, c.id));
+  if (failed) await raiseAlert(db, `delivery_failed:${c.id}`, "warning", `"${kindDef(c.kind).label}" to ${c.audience === "isp" ? "ISPs" : "residents"}: ${failed} delivery(ies) failed`, c.incidentId);
+  if (c.purpose === "initial")
+    await db.update(incidents).set({ firstCommAt: sql`coalesce(${incidents.firstCommAt}, ${(c.sentAt ?? now).toISOString()}::timestamptz)` }).where(eq(incidents.id, c.incidentId));
+}
+
+/** Cancel queued outage messages, or the copies of them, that nobody has received yet (cause corrections, restoration). */
 export async function cancelUnsentCommunications(db: Tx, incidentId: string, purposes: Purpose[], reason: string, exceptIds: string[] = []) {
   const rows = await db.select().from(communications).where(and(
     eq(communications.incidentId, incidentId), inArray(communications.purpose, purposes), inArray(communications.status, ["queued", "sending"])));
   for (const c of rows) {
     if (exceptIds.includes(c.id)) continue;
     const ds = await db.select().from(communicationDeliveries).where(eq(communicationDeliveries.communicationId, c.id));
-    if (ds.some((d) => ["accepted", "delivered", "sending"].includes(d.status))) continue; // already partly out — let it finish
+    if (ds.some((d) => ["accepted", "delivered", "sending"].includes(d.status))) {
+      await stopRemainingCopies(db, c, ds, ds.filter((d) => ["pending", "deferred"].includes(d.status)).map((d) => d.id), reason);
+      continue;
+    }
     await db.update(communicationDeliveries).set({ status: "cancelled", error: reason, updatedAt: clock.now() })
       .where(and(eq(communicationDeliveries.communicationId, c.id), inArray(communicationDeliveries.status, ["pending", "deferred"])));
     await db.update(communications).set({ status: "cancelled", cancelledReason: reason }).where(eq(communications.id, c.id));
+    await resolveAlert(db, `delivery_retry:${c.id}`);
     await addTimeline(db, incidentId, "communication", `Cancelled unsent "${c.kind}" to ${c.audience}: ${reason}`, null, { communicationId: c.id });
   }
 }
@@ -316,10 +340,17 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
     const ds = await tx.select().from(communicationDeliveries).where(eq(communicationDeliveries.communicationId, c.id));
     const anyOut = ds.some((d) => ["accepted", "delivered"].includes(d.status));
     // Never send a stale "still down" message once the link is confirmed restored.
-    if (OUTAGE_PURPOSES.includes(c.purpose as Purpose) && ["awaiting_rfo", "resolved", "interruption"].includes(inc.phase) && !anyOut) {
+    const tooLate = OUTAGE_PURPOSES.includes(c.purpose as Purpose) && ["awaiting_rfo", "resolved", "interruption"].includes(inc.phase);
+    if (tooLate && anyOut) {
+      const cut = clock.now().getTime() - LEASE_MS;
+      const waiting = ds.filter((d) => ["pending", "deferred"].includes(d.status) || (d.status === "sending" && !heldForWave(d) && (d.lastAttemptAt?.getTime() ?? 0) < cut)).map((d) => d.id);
+      if (waiting.length) { await stopRemainingCopies(tx, c, ds, waiting, "Link restored before this copy was sent"); return null; }
+    }
+    if (tooLate && !anyOut) {
       await tx.update(communicationDeliveries).set({ status: "cancelled", error: "Incident restored before send", updatedAt: clock.now() })
         .where(and(eq(communicationDeliveries.communicationId, c.id), inArray(communicationDeliveries.status, ["pending", "deferred", "sending"])));
       await tx.update(communications).set({ status: "cancelled", cancelledReason: "Link restored before this update was sent" }).where(eq(communications.id, c.id));
+      await resolveAlert(tx, `delivery_retry:${c.id}`);
       await addTimeline(tx, inc.id, "communication", `Cancelled "${kindDef(c.kind).label}" to ${c.audience}: link restored before it was sent`);
       return null;
     }

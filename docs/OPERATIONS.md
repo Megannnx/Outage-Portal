@@ -43,7 +43,10 @@ See `.env.example` (every variable is commented). Secrets live only in `.env` (m
 * `GET /api/health` → `200 {"ok":true,"db":true,"worker":true}` or `503`. Point your uptime monitor (or NetXMS itself) at it. `worker:false` means timers and deliveries are not running.
 * In-app: header pill (Live / Worker down), alert bell, **Admin › System health** (integrations, queue, dead-letter jobs, unmatched monitoring objects, audit-chain verification).
 * Logs: `docker compose logs worker web` (structured `[worker]`, `[api]`, `[migrate]` prefixes). Ship them to your log platform.
-* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages, nightly backup failed or not running.
+* Alerts the portal raises itself: worker/queue backlog, NetXMS silence, adapter not configured, delivery retrying/failed, recipient invalid, missing template, unmatched monitoring object, dead jobs, retrospective outages, nightly backup failed or not running, one of the worker's own checks failing.
+* Alerts close by themselves once the cause is gone: wording published, object linked, contact corrected, job retried, incident resolved. A *delivery failed* alert stays for 7 days after its incident is resolved, unless an administrator dismisses it, because someone may still need a phone call.
+* The worker's checks (NetXMS, escalations, health, alert clean-up) run separately, NetXMS first: an error in one never stops the others.
+* An escalation stays open while the link is up but not yet confirmed stable, so a link that drops again keeps its escalations. If a condition clears and later returns, people are emailed again.
 
 ## 3. Backup & recovery
 

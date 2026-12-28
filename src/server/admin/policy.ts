@@ -22,6 +22,7 @@ export async function changePolicy(db: DB, actor: Actor, changes: Record<string,
   const parsed = SettingsSchema.partial().parse(changes) as Record<string, unknown>;
   // Only the fields that were sent: the schema fills in its defaults for the others.
   const patch = Object.fromEntries(Object.keys(changes).filter((k) => parsed[k] !== undefined).map((k) => [k, parsed[k]]));
+  if (Array.isArray(patch.deliveryRetryMinutes) && !patch.deliveryRetryMinutes.length) throw badRequest("Give at least one retry step for deliveries, for example 1, 3, 10.");
   for (const p of (patch.telegramPatterns as string[] | undefined) ?? []) {
     try { new RegExp(p); } catch { throw badRequest(`Not a valid pattern: ${p}`); }
   }

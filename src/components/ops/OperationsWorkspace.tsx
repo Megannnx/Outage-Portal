@@ -83,7 +83,7 @@ export function OperationsWorkspace({ role }: { role: Role }) {
           <div className="min-h-0 flex-1 overflow-y-auto" role="listbox" aria-label="Incidents">
             {loading && !data && <div className="p-4 text-[13px] text-ink-muted">Loading incidents…</div>}
             {error && <div className="p-4 text-[13px] text-primary-bright">{error.message}</div>}
-            {data && !list.length && <div className="p-4"><Empty>{needsActionOnly ? "Nothing needs your action right now." : scope === "mine" ? "No incidents assigned to Technical." : "No open incidents. All monitored sites are up."}</Empty></div>}
+            {data && !list.length && <div className="p-4"><Empty>{emptyText(q, needsActionOnly, scope)}</Empty></div>}
             {list.map((x) => <Row key={x.id} x={x} role={role} now={now} selected={selected === x.id} onSelect={() => setSelected(x.id)} />)}
           </div>
         </aside>
@@ -106,6 +106,16 @@ export function OperationsWorkspace({ role }: { role: Role }) {
       </div>
     </div>
   );
+}
+
+/** Only an unfiltered list of open incidents may say that everything is up. */
+function emptyText(q: string, needsActionOnly: boolean, scope: string): string {
+  if (q.trim()) return `Nothing in this list matches “${q.trim()}”.`;
+  if (needsActionOnly) return "Nothing needs your action right now.";
+  if (scope === "mine") return "No incidents assigned to Technical.";
+  if (scope === "rfo") return "No outages are waiting for an RFO.";
+  if (scope === "recent") return "No incidents in the last 7 days.";
+  return "No open incidents. All monitored sites are up.";
 }
 
 function Kpi({ label, value, tone, onClick, active }: { label: string; value: number | string; tone?: "red" | "amber"; onClick?: () => void; active?: boolean }) {

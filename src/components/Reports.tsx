@@ -6,7 +6,7 @@ import { useApi, duration, dateTime } from "@/lib/client";
 import { Badge, Button, Card, ErrorNote, inputCls } from "@/components/ui";
 
 type Row = { name: string; count: number; downtime: number };
-type R = { report: any; previous: any; findings: { level: string; text: string }[]; trend: { month: string; outages: number; interruptions: number; downtimeHours: number }[] };
+type R = { report: any; previous: any; previousName: string; findings: { level: string; text: string }[]; trend: { month: string; outages: number; interruptions: number; downtimeHours: number }[] };
 
 function thisMonth() { const d = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Johannesburg", year: "numeric", month: "2-digit" }).format(new Date()); return d.slice(0, 7); }
 
@@ -39,9 +39,9 @@ export function Reports() {
       {data && s && (
         <>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-            <M label="Qualifying outages" v={s.qualifyingOutages} prev={p?.qualifyingOutages} lowerBetter />
+            <M label="Qualifying outages" v={s.qualifyingOutages} prev={p?.qualifyingOutages} prevName={data.previousName} lowerBetter title={data.report.definitions.qualifyingOutages} />
             <M label="Affected sites" v={s.affectedSites} />
-            <M label="Total downtime" v={duration(s.totalDowntimeSec, true)} />
+            <M label="Total downtime" v={duration(s.totalDowntimeSec, true)} title={data.report.definitions.totalDowntime} />
             <M label="MTRS" v={duration(s.mtrsSec, true)} title={data.report.definitions.mtrs} />
             <M label="First message after" v={duration(s.detectionToFirstCommSec)} title={data.report.definitions.detectionToFirstComm} />
             <M label="2-hour compliance" v={s.intervalCompliancePct == null ? "n/a" : `${s.intervalCompliancePct.toFixed(1)}%`} tone={s.intervalCompliancePct != null && s.intervalCompliancePct < 95 ? "red" : "green"} title={data.report.definitions.intervalCompliance} />
@@ -90,13 +90,13 @@ export function Reports() {
 function Sel({ label, v, on, opts }: { label: string; v: string; on: (v: string) => void; opts: [string, string][] }) {
   return <div><div className="text-2xs font-semibold uppercase tracking-wide text-ink-muted">{label}</div><select className={clsx(inputCls, "max-w-[200px]")} value={v} onChange={(e) => on(e.target.value)}><option value="">All</option>{opts.map(([a, b]) => <option key={a} value={a}>{b}</option>)}</select></div>;
 }
-function M({ label, v, prev, tone, title, lowerBetter }: { label: string; v: React.ReactNode; prev?: number; tone?: "red" | "green" | "amber"; title?: string; lowerBetter?: boolean }) {
+function M({ label, v, prev, prevName, tone, title, lowerBetter }: { label: string; v: React.ReactNode; prev?: number; prevName?: string; tone?: "red" | "green" | "amber"; title?: string; lowerBetter?: boolean }) {
   const delta = typeof v === "number" && typeof prev === "number" ? v - prev : null;
   return (
     <div title={title} className="rounded-xl border border-line bg-surface px-3 py-2.5">
       <div className="text-2xs font-semibold uppercase tracking-wide text-ink-muted">{label}</div>
       <div className={clsx("tabular text-[22px] font-extrabold", tone === "red" && "text-primary-bright", tone === "green" && "text-success", tone === "amber" && "text-warning")}>{v}</div>
-      {delta != null && <div className={clsx("text-2xs", delta === 0 ? "text-ink-muted" : (delta > 0) === !!lowerBetter ? "text-primary-bright" : "text-success")}>{delta > 0 ? "+" : ""}{delta} vs previous</div>}
+      {delta != null && <div className={clsx("text-2xs", delta === 0 ? "text-ink-muted" : (delta > 0) === !!lowerBetter ? "text-primary-bright" : "text-success")}>{delta > 0 ? "+" : ""}{delta} vs {prevName ?? "previous"}</div>}
     </div>
   );
 }

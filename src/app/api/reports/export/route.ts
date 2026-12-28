@@ -11,7 +11,7 @@ export const GET = route({ perm: "reports.view" }, async ({ req, actor }) => {
   const url = new URL(req.url);
   const format = url.searchParams.get("format") ?? "pdf";
   const { filters, prevFilters, label } = parseReportQuery(url);
-  const [r, prev, t] = await Promise.all([buildReport(db, filters), buildReport(db, prevFilters), trend(db, filters.to)]);
+  const [r, prev, t] = await Promise.all([buildReport(db, filters), buildReport(db, prevFilters), trend(db, filters)]);
   await audit(db, actor, "report.exported", "report", label, null, { format, from: fmtDateTime(filters.from), to: fmtDateTime(filters.to) });
   const name = `ATEC-outage-report-${label}`;
   if (format === "csv") return new Response(toCsv(r), { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${name}.csv"` } });

@@ -29,7 +29,7 @@ export const SettingsSchema = z.object({
    * below receive resident messages; live = the site's residents receive them.
    */
   residentDelivery: z.enum(["off", "test", "live"]).default("off"),
-  residentTestAccounts: z.array(z.string().trim().min(1).max(64)).max(10).default([]),
+  residentTestAccounts: z.array(z.string().trim().min(1).max(64)).max(10).transform((xs) => [...new Set(xs)]).default([]),
   /** Hard bounces before a recipient is marked invalid. */
   bounceInvalidThreshold: z.number().int().min(1).max(10).default(2),
   /** Minimum extraction confidence for a fact to be pre-ticked. */

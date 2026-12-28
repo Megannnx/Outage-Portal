@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { api, dateTime, useApi } from "@/lib/client";
-import { Badge, Button, Card, ErrorNote, Field, inputCls } from "@/components/ui";
+import { Badge, Button, Card, ErrorNote, Field, ListInput, inputCls } from "@/components/ui";
 import { Crud } from "./Crud";
 
 type Opt = { value: string; label: string };
@@ -155,7 +155,7 @@ export function Policies() {
                   </select>
                 </Field>
                 <Field label="Test account code(s)" hint="Comma-separated client account codes that receive resident messages in Test mode">
-                  <input className={inputCls} value={(s.residentTestAccounts ?? []).join(", ")} onChange={(e) => setS({ ...s, residentTestAccounts: e.target.value.split(",").map((x) => x.trim()).filter(Boolean) })} />
+                  <ListInput value={s.residentTestAccounts ?? []} parse={(xs) => xs} onChange={(v) => setS({ ...s, residentTestAccounts: v })} />
                 </Field>
               </div>
               <div className="mt-1 text-2xs text-ink-muted">While Off or Test, resident messages are still prepared and shown on each incident, so the wording can be checked — they are just not delivered to real residents.</div>
@@ -163,9 +163,9 @@ export function Policies() {
             <Field label="Support contact — FSN sites ({{support_contact}})"><input className={inputCls} value={s.supportContactByNetwork?.FSN ?? ""} onChange={(e) => setS({ ...s, supportContactByNetwork: { ...s.supportContactByNetwork, FSN: e.target.value } })} /></Field>
             <Field label="Support contact — FMAS sites ({{support_contact}})"><input className={inputCls} value={s.supportContactByNetwork?.FMAS ?? ""} onChange={(e) => setS({ ...s, supportContactByNetwork: { ...s.supportContactByNetwork, FMAS: e.target.value } })} /></Field>
             <Field label="Support contact — sites with no network set"><input className={inputCls} value={s.supportContact} onChange={(e) => setS({ ...s, supportContact: e.target.value })} /></Field>
-            <Field label="NetXMS 'down' events" hint="Comma-separated"><input className={inputCls} value={s.downEvents.join(", ")} onChange={(e) => setS({ ...s, downEvents: e.target.value.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean) })} /></Field>
-            <Field label="NetXMS 'up' events"><input className={inputCls} value={s.upEvents.join(", ")} onChange={(e) => setS({ ...s, upEvents: e.target.value.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean) })} /></Field>
-            <Field label="Delivery retry backoff (minutes)"><input className={inputCls} value={s.deliveryRetryMinutes.join(", ")} onChange={(e) => setS({ ...s, deliveryRetryMinutes: e.target.value.split(",").map((x) => Number(x.trim())).filter((x) => x > 0) })} /></Field>
+            <Field label="NetXMS 'down' events" hint="Comma-separated"><ListInput value={s.downEvents} parse={(xs) => xs.map((x) => x.toUpperCase())} onChange={(v) => setS({ ...s, downEvents: v })} /></Field>
+            <Field label="NetXMS 'up' events"><ListInput value={s.upEvents} parse={(xs) => xs.map((x) => x.toUpperCase())} onChange={(v) => setS({ ...s, upEvents: v })} /></Field>
+            <Field label="Delivery retry backoff (minutes)" hint="Comma-separated whole minutes"><ListInput value={s.deliveryRetryMinutes} parse={(xs) => xs.map(Number).filter((x) => Number.isInteger(x) && x > 0)} onChange={(v) => setS({ ...s, deliveryRetryMinutes: v })} /></Field>
           </div>
         </Card>
       )}

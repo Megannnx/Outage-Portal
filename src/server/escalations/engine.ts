@@ -17,6 +17,7 @@ import { queueInternal, internalAddresses } from "../comms/internal";
 import { raiseAlert, resolveAlert } from "../lib/alerts";
 import { addTimeline } from "../incidents/timeline";
 import type { TechState } from "../domain/catalog";
+import { residentTransport } from "../integrations/wave";
 
 export const TRIGGERS = {
   cause_overdue: "Service Desk has not confirmed the cause",
@@ -30,7 +31,11 @@ export const TRIGGERS = {
 } as const;
 export type Trigger = keyof typeof TRIGGERS;
 
-interface Condition { incidentId: string; subjectRef: string; since: Date; message: string; team: string }
+interface Condition {
+  incidentId: string; subjectRef: string; since: Date; message: string; team: string;
+  /** The link is up but not yet confirmed stable: keep what was raised, raise nothing new. If it drops again, nothing was lost. */
+  hold?: boolean;
+}
 
 async function conditions(tx: Tx, trigger: Trigger, now: Date): Promise<Condition[]> {
   const out: Condition[] = [];
@@ -39,16 +44,17 @@ async function conditions(tx: Tx, trigger: Trigger, now: Date): Promise<Conditio
   for (const { i, site } of open) {
     const base = `${i.reference} ${site.name}`;
     const ts = (i.techState ?? {}) as TechState;
+    const hold = i.phase === "restoring", ongoing = i.phase === "active" || hold;
     switch (trigger) {
       case "cause_overdue":
-        if (i.phase === "active" && !i.causeKey && i.validatedAt) out.push({ incidentId: i.id, subjectRef: "", since: i.validatedAt, message: `${base}: cause not confirmed`, team: site.technicalTeam });
+        if (ongoing && !i.causeKey && i.validatedAt) out.push({ hold, incidentId: i.id, subjectRef: "", since: i.validatedAt, message: `${base}: cause not confirmed`, team: site.technicalTeam });
         break;
       case "dispatch_not_created": {
-        if (i.phase !== "active" || !i.causeKey || !i.causeConfirmedAt) break;
+        if (!ongoing || !i.causeKey || !i.causeConfirmedAt) break;
         const [c] = await tx.select().from(causeOptions).where(eq(causeOptions.key, i.causeKey));
         if (!c?.requiresDispatch) break;
         const ds = await tx.select().from(technicianDispatches).where(and(eq(technicianDispatches.incidentId, i.id), sql`${technicianDispatches.status} <> 'cancelled'`));
-        if (!ds.length) out.push({ incidentId: i.id, subjectRef: i.causeConfirmedAt.toISOString(), since: i.causeConfirmedAt, message: `${base}: ${c.label} — URGENT technician dispatch not yet logged`, team: site.technicalTeam });
+        if (!ds.length) out.push({ hold, incidentId: i.id, subjectRef: i.causeConfirmedAt.toISOString(), since: i.causeConfirmedAt, message: `${base}: ${c.label} — URGENT technician dispatch not yet logged`, team: site.technicalTeam });
         break;
       }
       case "dispatch_unacknowledged": {
@@ -57,14 +63,14 @@ async function conditions(tx: Tx, trigger: Trigger, now: Date): Promise<Conditio
         break;
       }
       case "technical_update_overdue":
-        if (i.phase === "active" && i.technicalAssigned) {
+        if (ongoing && i.technicalAssigned) {
           const since = i.lastTechnicalUpdateAt ?? i.causeConfirmedAt ?? i.validatedAt ?? i.createdAt;
-          out.push({ incidentId: i.id, subjectRef: since.toISOString(), since, message: `${base}: no technical update since ${fmtDateTime(since)}`, team: i.assignedTeam ?? site.technicalTeam });
+          out.push({ hold, incidentId: i.id, subjectRef: since.toISOString(), since, message: `${base}: no technical update since ${fmtDateTime(since)}`, team: i.assignedTeam ?? site.technicalTeam });
         }
         break;
       case "eta_passed":
-        if (i.phase === "active" && ts.eta && !ts.etaUnavailable && new Date(ts.eta) < now)
-          out.push({ incidentId: i.id, subjectRef: ts.eta, since: new Date(ts.eta), message: `${base}: ETA ${fmtDateTime(ts.eta)} has passed — customers will no longer be quoted it; obtain a new ETA`, team: i.assignedTeam ?? site.technicalTeam });
+        if (ongoing && ts.eta && !ts.etaUnavailable && new Date(ts.eta) < now)
+          out.push({ hold, incidentId: i.id, subjectRef: ts.eta, since: new Date(ts.eta), message: `${base}: ETA ${fmtDateTime(ts.eta)} has passed — customers will no longer be quoted it; obtain a new ETA`, team: i.assignedTeam ?? site.technicalTeam });
         break;
       case "rfo_overdue":
         if (i.phase === "awaiting_rfo" && i.rfoStatus === "awaiting" && i.restorationConfirmedAt)
@@ -93,9 +99,10 @@ export async function runEscalationSweep(db: DB) {
   const byTrigger = new Map<string, typeof rules>();
   for (const r of rules) byTrigger.set(r.trigger, [...(byTrigger.get(r.trigger) ?? []), r].sort((a, b) => a.level - b.level));
 
+  const failed: string[] = [];
   for (const trigger of Object.keys(TRIGGERS) as Trigger[]) {
     const tRules = byTrigger.get(trigger) ?? [];
-    await db.transaction(async (tx) => {
+    try { await db.transaction(async (tx) => {
       const conds = await conditions(tx, trigger, now);
       const live = new Set<string>();
       for (const c of conds) {
@@ -103,16 +110,22 @@ export async function runEscalationSweep(db: DB) {
           const key = `${c.incidentId}|${rule.id}|${c.subjectRef}`;
           if (minutesBetween(c.since, now) < rule.afterMinutes) continue;
           live.add(key);
+          if (c.hold) continue;
           const bh = isBusinessHours(now, settings.businessHoursStart, settings.businessHoursEnd);
           if (rule.window === "business_hours" && !bh) continue;
           if (rule.window === "after_hours" && bh) continue;
+          // One row per incident, rule and subject. One that was resolved is opened again when its condition returns.
           const [row] = await tx.insert(escalations).values({
             incidentId: c.incidentId, ruleId: rule.id, trigger, level: rule.level, subjectRef: c.subjectRef, raisedAt: now, message: c.message,
-          }).onConflictDoNothing().returning();
-          if (!row) continue; // already raised
+          }).onConflictDoUpdate({
+            target: [escalations.incidentId, escalations.ruleId, escalations.subjectRef],
+            set: { resolvedAt: null, acknowledgedAt: null, acknowledgedBy: null, raisedAt: now, message: c.message },
+            setWhere: sql`${escalations.resolvedAt} is not null`,
+          }).returning();
+          if (!row) continue; // already open
           const to = await internalAddresses(tx, { roles: rule.notifyRoles, emails: rule.notifyEmails, team: rule.notifyTeam ? c.team : null });
           await queueInternal(tx, {
-            key: `esc:${row.id}`, incidentId: c.incidentId, to,
+            key: `esc:${row.id}:${now.getTime()}`, incidentId: c.incidentId, to,
             subject: `Escalation L${rule.level}: ${c.message}`,
             text: `${TRIGGERS[trigger]}.\n\n${c.message}\nOutstanding for ${fmtDuration((now.getTime() - c.since.getTime()) / 1000)} (threshold ${rule.afterMinutes} min).\n\nThis is an internal escalation. Customer communications continue automatically.`,
           });
@@ -131,12 +144,13 @@ export async function runEscalationSweep(db: DB) {
       const prefix = ALERT_PREFIX[trigger];
       const openAlerts = await tx.select({ key: alerts.key }).from(alerts).where(and(isNull(alerts.resolvedAt), sql`${alerts.key} like ${prefix + "%"}`));
       for (const a of openAlerts) if (!liveAlerts.has(a.key)) await resolveAlert(tx, a.key);
-    });
+    }); } catch (e) { failed.push(`${trigger}: ${(e as Error).message}`); } // the other escalations still run
   }
   // "No recipients configured" warnings for escalation e-mails whose escalation has been resolved.
   await db.execute(sql`update system_alerts a set resolved_at = ${now.toISOString()}::timestamptz
     where a.resolved_at is null and a.key like 'internal_no_recipients:esc:%'
-      and exists (select 1 from escalations e where e.resolved_at is not null and a.key = 'internal_no_recipients:esc:' || e.id::text)`);
+      and exists (select 1 from escalations e where e.resolved_at is not null and split_part(a.key, ':', 3) = e.id::text)`);
+  if (failed.length) throw new Error(failed.join("; "));
 }
 
 const ALERT_PREFIX: Record<Trigger, string> = {
@@ -175,7 +189,7 @@ export async function runHealthSweep(db: DB) {
   // Wave collects resident notices; if it stops collecting, residents are not being told.
   const waiting = await db.execute(sql`select count(*)::int as n, min(updated_at) as oldest from communication_deliveries where channel = 'client_api' and status = 'pending' and updated_at < ${addMinutes(now, -5).toISOString()}`);
   const w = waiting.rows[0] as { n: number; oldest: string | null };
-  if (process.env.CLIENT_API_URL == null && w.n > 0) await raiseAlert(db, "wave_not_collecting", "critical", `Wave has not collected ${w.n} resident notice(s) for over 5 minutes — residents are not being informed. Check Wave's connection to the portal.`);
+  if (residentTransport() === "pull" && w.n > 0) await raiseAlert(db, "wave_not_collecting", "critical", `Wave has not collected ${w.n} resident notice(s) for over 5 minutes — residents are not being informed. Check Wave's connection to the portal.`);
   else await resolveAlert(db, "wave_not_collecting");
   if (process.env.BACKUP_ALERTS === "true") await checkBackup(db);
   void alerts;

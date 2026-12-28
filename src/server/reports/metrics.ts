@@ -19,9 +19,9 @@ import { format } from "date-fns";
 export interface ReportFilters { from: Date; to: Date; estate?: string; siteId?: string; providerId?: string; causeKey?: string; team?: string; status?: string }
 
 export const DEFINITIONS: Record<string, string> = {
-  qualifyingOutages: "Incidents where a site stayed down for at least the validation period (default 3 min) and customers were notified. Short interruptions are counted separately.",
+  qualifyingOutages: "Incidents where a site stayed down for at least the validation period (default 3 min), counted in the period they started. Includes outages the portal only learnt about after they ended. Short interruptions are counted separately.",
   interruptions: "Site went down and recovered inside the validation window. No customer communication is sent; kept for network-quality analysis.",
-  totalDowntime: "Sum of (restored time − outage start time) for qualifying outages restored in the period. Ongoing outages are counted up to now in 'active' only.",
+  totalDowntime: "Sum of (restored time − outage start time) for qualifying outages that started in the period and have been restored. The whole outage counts in the period it started. An outage that is still down adds nothing until it is restored. The six-month trend uses the same rule.",
   mtrs: "Mean Time to Restore Service: average of (restored time − outage start time) for restored qualifying outages.",
   mttr: "Mean Time to Repair: average of (restored time − technician on-site time) where a dispatch recorded an on-site time. Not measurable otherwise.",
   restoreToRfo: "Average time from restoration to the verified RFO being received from the provider.",
@@ -62,6 +62,11 @@ export async function buildReport(db: DB, f: ReportFilters) {
   if (f.providerId) rows = rows.filter((r) => r.site.backhaulProviderId === f.providerId);
   if (f.team) rows = rows.filter((r) => (r.i.assignedTeam ?? r.site.technicalTeam) === f.team);
 
+  // Two different sites can have the same name (one per network): those are shown with their code, never added together.
+  const names = new Map<string, number>();
+  for (const x of await db.select({ name: sites.name }).from(sites)) names.set(nameKey(x.name), (names.get(nameKey(x.name)) ?? 0) + 1);
+  const siteLabel = (x: { name: string; code: string }) => ((names.get(nameKey(x.name)) ?? 0) > 1 ? `${x.name} (${x.code})` : x.name);
+
   const qualifying = rows.filter((r) => r.i.phase !== "interruption");
   const interruptions = rows.filter((r) => r.i.phase === "interruption");
   const ids = qualifying.map((r) => r.i.id);
@@ -87,10 +92,10 @@ export async function buildReport(db: DB, f: ReportFilters) {
     }
     return [...m.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.count - a.count || b.downtime - a.downtime);
   };
-  const bySite = groupCount((r) => r.site.name);
+  const bySite = groupCount((r) => siteLabel(r.site));
   const repeatSites = bySite.filter((s) => s.count >= 2);
   const interruptionsBySite = new Map<string, number>();
-  for (const r of interruptions) interruptionsBySite.set(r.site.name, (interruptionsBySite.get(r.site.name) ?? 0) + 1);
+  for (const r of interruptions) interruptionsBySite.set(siteLabel(r.site), (interruptionsBySite.get(siteLabel(r.site)) ?? 0) + 1);
 
   // ── Restoration ──
   const mttr = nn(restored.map((r) => {
@@ -123,7 +128,7 @@ export async function buildReport(db: DB, f: ReportFilters) {
   const failuresBySite = new Map<string, number>();
   for (const fd of failedDeliveries) {
     const r = qualifying.find((q) => q.i.id === fd.incidentId);
-    if (r) failuresBySite.set(r.site.name, (failuresBySite.get(r.site.name) ?? 0) + 1);
+    if (r) failuresBySite.set(siteLabel(r.site), (failuresBySite.get(siteLabel(r.site)) ?? 0) + 1);
   }
   const failuresByIsp = new Map<string, number>();
   for (const fd of failedDeliveries) if (fd.d.ispId) failuresByIsp.set(fd.d.address, (failuresByIsp.get(fd.d.address) ?? 0) + 1);
@@ -173,7 +178,7 @@ export async function buildReport(db: DB, f: ReportFilters) {
   };
 
   const incidentRows = rows.map((r) => ({
-    reference: r.i.reference, site: r.site.name, estate: r.site.estate, provider: r.provider ?? "", cause: r.cause ?? (r.i.phase === "interruption" ? "Short interruption" : "Not confirmed"),
+    reference: r.i.reference, site: siteLabel(r.site), estate: r.site.estate, provider: r.provider ?? "", cause: r.cause ?? (r.i.phase === "interruption" ? "Short interruption" : "Not confirmed"),
     status: r.i.status, start: r.i.outageStartedAt, restored: r.i.restoredAt, downtimeSec: r.i.restoredAt ? secs(r.i.outageStartedAt, r.i.restoredAt) : null,
     rfo: r.i.rfoStatus, comms: comms.filter((c) => c.incidentId === r.i.id && c.audience === "resident" && c.status !== "cancelled").length,
     flaps: r.i.flapCount, retrospective: r.i.retrospective,
@@ -187,11 +192,13 @@ export async function buildReport(db: DB, f: ReportFilters) {
     deliveryFailuresBySite: [...failuresBySite.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
     deliveryFailuresByIspAddress: [...failuresByIsp.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
     downtimeDistribution: bucket(downtimes),
-    rfoBacklog: qualifying.filter((r) => r.i.phase === "awaiting_rfo" && r.i.rfoStatus === "awaiting").map((r) => ({ reference: r.i.reference, site: r.site.name, ageSec: secs(r.i.restorationConfirmedAt, now) }))
+    rfoBacklog: qualifying.filter((r) => r.i.phase === "awaiting_rfo" && r.i.rfoStatus === "awaiting").map((r) => ({ reference: r.i.reference, site: siteLabel(r.site), ageSec: secs(r.i.restorationConfirmedAt, now) }))
       .sort((a, b) => (b.ageSec ?? 0) - (a.ageSec ?? 0)),
     incidents: incidentRows,
   };
 }
+
+const nameKey = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 
 function bucket(xs: number[]) {
   const b = [{ label: "< 30 min", max: 1800 }, { label: "30–60 min", max: 3600 }, { label: "1–2 h", max: 7200 }, { label: "2–4 h", max: 14400 }, { label: "4–8 h", max: 28800 }, { label: "8–24 h", max: 86400 }, { label: "> 24 h", max: Infinity }];
@@ -200,23 +207,39 @@ function bucket(xs: number[]) {
 
 export type Report = Awaited<ReturnType<typeof buildReport>>;
 
-/** Six-month trend + previous period comparison. */
-export async function trend(db: DB, endExclusive: Date, months = 6) {
+/** The last six calendar months up to the end of the report's period, with the same filters as the report. */
+export async function trend(db: DB, f: ReportFilters, months = 6) {
+  const conds = [sql`true`];
+  if (f.siteId) conds.push(sql`i.site_id = ${f.siteId}`);
+  if (f.causeKey) conds.push(sql`i.cause_key = ${f.causeKey}`);
+  if (f.status) conds.push(sql`i.status::text = ${f.status}`);
+  if (f.estate) conds.push(sql`s.estate = ${f.estate}`);
+  if (f.providerId) conds.push(sql`s.backhaul_provider_id = ${f.providerId}`);
+  if (f.team) conds.push(sql`coalesce(i.assigned_team, s.technical_team) = ${f.team}`);
+  const where = sql.join(conds, sql` and `);
   const out: { month: string; outages: number; interruptions: number; downtimeHours: number }[] = [];
   for (let k = months - 1; k >= 0; k--) {
-    // Calendar months in the display time zone (SAST), ending at endExclusive.
-    const e = inTz(endExclusive);
-    const from = new Date(new TZDate(e.getFullYear(), e.getMonth() - k - 1, 1, 0, 0, 0, DISPLAY_TZ).getTime());
-    const to = new Date(new TZDate(e.getFullYear(), e.getMonth() - k, 1, 0, 0, 0, DISPLAY_TZ).getTime());
+    // Calendar months in the display time zone (SAST); the last one holds the last moment of the period.
+    const e = inTz(new Date(f.to.getTime() - 1));
+    const from = new Date(new TZDate(e.getFullYear(), e.getMonth() - k, 1, 0, 0, 0, DISPLAY_TZ).getTime());
+    const to = new Date(new TZDate(e.getFullYear(), e.getMonth() - k + 1, 1, 0, 0, 0, DISPLAY_TZ).getTime());
     const r = await db.execute(sql`
-      select count(*) filter (where phase <> 'interruption')::int as outages,
-             count(*) filter (where phase = 'interruption')::int as interruptions,
-             coalesce(sum(extract(epoch from (restored_at - outage_started_at))) filter (where phase <> 'interruption' and restored_at is not null), 0)::float as downtime
-      from incidents where outage_started_at >= ${from.toISOString()} and outage_started_at < ${to.toISOString()}`);
+      select count(*) filter (where i.phase <> 'interruption')::int as outages,
+             count(*) filter (where i.phase = 'interruption')::int as interruptions,
+             coalesce(sum(extract(epoch from (i.restored_at - i.outage_started_at))) filter (where i.phase <> 'interruption' and i.restored_at >= i.outage_started_at), 0)::float as downtime
+      from incidents i join sites s on s.id = i.site_id
+      where i.outage_started_at >= ${from.toISOString()} and i.outage_started_at < ${to.toISOString()} and ${where}`);
     const row = r.rows[0] as { outages: number; interruptions: number; downtime: number };
     out.push({ month: format(inTz(from), "yyyy-MM"), outages: row.outages, interruptions: row.interruptions, downtimeHours: Math.round((row.downtime / 3600) * 10) / 10 });
   }
   return out;
+}
+
+/** "November 2026" for a whole month, otherwise "3 Nov 2026 – 9 Nov 2026". */
+export function periodName(p: { from: Date; to: Date }): string {
+  const a = inTz(p.from), b = inTz(new Date(p.to.getTime() - 1)), end = inTz(p.to);
+  const wholeMonth = a.getDate() === 1 && end.getDate() === 1 && format(a, "HH:mm") === "00:00" && format(end, "HH:mm") === "00:00" && format(a, "yyyy-MM") === format(b, "yyyy-MM");
+  return wholeMonth ? format(a, "MMMM yyyy") : `${format(a, "d MMM yyyy")} – ${format(b, "d MMM yyyy")}`;
 }
 
 /** Findings and recommendations derived strictly from the numbers. */
@@ -230,7 +253,10 @@ export function findings(r: Report, prev: Report | null) {
   if (s.qualifyingOutages < 5) out.push({ level: "info", text: `Only ${s.qualifyingOutages} qualifying outage(s) — averages below are indicative, not statistically meaningful.` });
   if (prev && prev.summary.qualifyingOutages >= 3) {
     const d = s.qualifyingOutages - prev.summary.qualifyingOutages;
-    out.push({ level: d > 0 ? "attention" : "info", text: `Outages ${d >= 0 ? "increased" : "decreased"} from ${prev.summary.qualifyingOutages} to ${s.qualifyingOutages} compared with the previous period.` });
+    const before = periodName(prev.period), unfinished = r.period.to > r.generatedAt ? " This period is not finished yet." : "";
+    out.push({ level: d > 0 ? "attention" : "info", text: d === 0
+      ? `There were ${s.qualifyingOutages} outages, the same number as in ${before}.${unfinished}`
+      : `Outages ${d > 0 ? "increased" : "decreased"} from ${prev.summary.qualifyingOutages} in ${before} to ${s.qualifyingOutages}.${unfinished}` });
   }
   for (const site of r.repeatSites.slice(0, 5)) out.push({ level: "action", text: `${site.name} had ${site.count} outages — review for a recurring root cause.` });
   for (const site of r.interruptionsBySite.filter((x) => x.count >= 5).slice(0, 5)) out.push({ level: "attention", text: `${site.name} had ${site.count} short interruptions (under the validation period) — possible unstable link or power.` });

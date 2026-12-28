@@ -54,7 +54,7 @@ it("Scenario I: monthly report matches what happened", async () => {
 
   const csv = toCsv(r);
   expect(csv).toContain("Dowerview");
-  const t = await trend(w.db, new Date("2026-11-30T22:00:00Z"));
+  const t = await trend(w.db, r.filters);
   expect(t.at(-1)).toMatchObject({ outages: 2, interruptions: 1 });
   const x = await toXlsx(r, t, null);
   expect(x.subarray(0, 2).toString()).toBe("PK");

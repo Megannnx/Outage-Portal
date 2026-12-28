@@ -56,4 +56,4 @@ Wording also comes from three admin vocabularies flagged *customer-facing*: caus
 
 ## Reports
 
-**Reports** — choose a month (and optional filters), read the findings, export **PDF** (management pack), **Excel** (all tables) or **CSV**. Every number is computed from recorded events; definitions are at the bottom of the page and in the PDF. With little data the report says so instead of drawing conclusions.
+**Reports** — choose a month (and optional filters), read the findings, export **PDF** (management pack), **Excel** (all tables) or **CSV**. Every number is computed from recorded events; definitions are at the bottom of the page and in the PDF. With little data the report says so instead of drawing conclusions. The filters apply to everything on the page, including the six-month trend. A month is compared with the calendar month before it. An outage counts, with all its downtime, in the month it started. Two sites with the same name are listed separately, each with its site code.
