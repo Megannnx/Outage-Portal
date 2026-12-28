@@ -6,7 +6,7 @@ import { api, ApiError } from "@/lib/client";
 import type { Detail } from "@/lib/types";
 import { Button, Card, ErrorNote, Field, MessagePreview, Modal, inputCls } from "@/components/ui";
 
-type Preview = { cause: { label: string; requiresDispatch: boolean; assignsTechnical: boolean }; willSendNow: boolean; siteName: string; kind: string | null; subject: string; body: string };
+type Preview = { version: number; cause: { label: string; requiresDispatch: boolean; assignsTechnical: boolean }; willSendNow: boolean; siteName: string; kind: string | null; subject: string; body: string };
 const PRIMARY = [
   { key: "power_area", icon: Zap, hint: "Electricity is out in the surrounding area" },
   { key: "power_server_room", icon: Server, hint: "Power problem in the site's server room / cabinet" },
@@ -27,14 +27,20 @@ export function CausePanel({ d, onDone }: { d: Detail; onDone: () => void }) {
     try { setPreview(await api<Preview>(`/api/incidents/${d.incident.id}/cause-preview?causeKey=${key}`)); } catch (e) { setErr((e as Error).message); }
   }
   async function confirm() {
-    if (!pick) return;
+    if (!pick || !preview) return;
     setBusy(true); setErr(null);
     try {
-      await api(`/api/incidents/${d.incident.id}/cause`, { body: { causeKey: pick, expectedVersion: d.incident.version, note: note || undefined } });
+      await api(`/api/incidents/${d.incident.id}/cause`, { body: { causeKey: pick, expectedVersion: preview.version, note: note || undefined } });
       setPick(null); onDone();
     } catch (e) {
-      setErr(e instanceof ApiError && e.status === 409 ? "Someone else updated this incident a moment ago. The latest details have been loaded — check them, then confirm again." : (e as Error).message);
-      if (e instanceof ApiError && e.status === 409) onDone();
+      if (e instanceof ApiError && e.status === 409) {
+        // The version comes from the preview on screen, not from the live-refreshed page: otherwise a
+        // colleague's change arriving while this window is open would be overwritten without a warning.
+        const key = pick;
+        onDone();
+        try { setPreview(await api<Preview>(`/api/incidents/${d.incident.id}/cause-preview?causeKey=${key}`)); } catch { setPreview(null); }
+        setErr("This incident changed while this window was open. The latest details have been loaded — check the cause and the message, then confirm again.");
+      } else setErr((e as Error).message);
     } finally { setBusy(false); }
   }
   return (
@@ -66,6 +72,7 @@ export function CausePanel({ d, onDone }: { d: Detail; onDone: () => void }) {
           <ErrorNote error={err} />
           {preview && (
             <>
+              {current && <div className="text-[13px]">Cause confirmed so far: <b>{d.causeOptions.find((c) => c.key === current)?.label ?? current}</b></div>}
               <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[13px]">
                 Site: <b>{preview.siteName}</b>. {preview.willSendNow
                   ? <>This approved message will be sent <b>now</b> to this site&apos;s residents and ISPs, and the 2-hour update clock restarts.</>

@@ -8,9 +8,13 @@ export interface OutboundMessage {
 }
 export interface SendResult { status: "accepted" | "delivered"; providerMessageId?: string }
 
-/** transient=true → retry later (timeouts, 5xx, 429). transient=false → permanent failure. */
+/**
+ * transient=true → retry later (timeouts, 5xx, 429). transient=false → permanent failure.
+ * accountWide=true → our side is the problem (login refused, sending limit, server unreachable):
+ * no other address would work right now either, and the recipient is not to blame.
+ */
 export class DeliveryError extends Error {
-  constructor(message: string, public transient: boolean, public code = "delivery_error") { super(message); }
+  constructor(message: string, public transient: boolean, public code = "delivery_error", public accountWide = false) { super(message); }
 }
 
 export interface DeliveryAdapter {

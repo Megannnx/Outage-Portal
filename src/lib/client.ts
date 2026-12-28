@@ -3,12 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 export class ApiError extends Error { constructor(public status: number, public code: string, message: string, public details?: any) { super(message); } }
 
-export async function api<T = any>(url: string, init?: { method?: string; body?: unknown }): Promise<T> {
+export async function api<T = any>(url: string, init?: { method?: string; body?: unknown; timeoutMs?: number }): Promise<T> {
   const res = await fetch(url, {
     method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
     headers: init?.body !== undefined ? { "content-type": "application/json" } : undefined,
     body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
     credentials: "same-origin", cache: "no-store",
+    signal: init?.timeoutMs ? AbortSignal.timeout(init.timeoutMs) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -22,27 +23,46 @@ export async function api<T = any>(url: string, init?: { method?: string; body?:
   return data as T;
 }
 
-/** Shared live-update channel (one EventSource per tab). */
+/**
+ * Live updates: each tab asks "has anything changed?" every few seconds and refetches when it has.
+ * Deliberately short requests, not one open connection per tab: over plain HTTP a browser allows
+ * only six connections to a server for all its tabs together, so six open tabs froze the portal.
+ */
 type Listener = () => void;
+const LIVE_MS = 3_000, HIDDEN_MS = 15_000;
 const listeners = new Set<Listener>();
-let es: EventSource | null = null;
-let connected = false;
 const statusListeners = new Set<(ok: boolean) => void>();
-function ensureStream() {
-  if (es || typeof window === "undefined") return;
-  es = new EventSource("/api/stream");
-  es.addEventListener("changed", () => listeners.forEach((l) => l()));
-  es.addEventListener("ping", () => { if (!connected) { connected = true; statusListeners.forEach((s) => s(true)); } });
-  es.onopen = () => { connected = true; statusListeners.forEach((s) => s(true)); };
-  es.onerror = () => { connected = false; statusListeners.forEach((s) => s(false)); };
+let watching = false, checking = false, connected = true;
+let mark: string | null = null;
+let nextCheck: ReturnType<typeof setTimeout> | undefined;
+function setConnected(ok: boolean) {
+  if (ok === connected) return;
+  connected = ok; statusListeners.forEach((s) => s(ok));
+}
+async function checkForChanges() {
+  if (checking) return;
+  checking = true; clearTimeout(nextCheck);
+  try {
+    const r = await api<{ mark: string }>("/api/changes", { timeoutMs: 10_000 });
+    setConnected(true);
+    // The first answer also counts as a change: something may have happened while the page was loading.
+    if (r.mark !== mark) { mark = r.mark; listeners.forEach((l) => l()); }
+  } catch { setConnected(false); }
+  finally { checking = false; nextCheck = setTimeout(checkForChanges, document.hidden ? HIDDEN_MS : LIVE_MS); }
+}
+function ensureWatching() {
+  if (watching || typeof window === "undefined") return;
+  watching = true;
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) void checkForChanges(); });
+  void checkForChanges();
 }
 export function useLive(fn: Listener) {
   const ref = useRef(fn); ref.current = fn;
-  useEffect(() => { ensureStream(); const l = () => ref.current(); listeners.add(l); return () => { listeners.delete(l); }; }, []);
+  useEffect(() => { ensureWatching(); const l = () => ref.current(); listeners.add(l); return () => { listeners.delete(l); }; }, []);
 }
 export function useLiveStatus() {
   const [ok, setOk] = useState(true);
-  useEffect(() => { ensureStream(); statusListeners.add(setOk); return () => { statusListeners.delete(setOk); }; }, []);
+  useEffect(() => { ensureWatching(); setOk(connected); statusListeners.add(setOk); return () => { statusListeners.delete(setOk); }; }, []);
   return ok;
 }
 

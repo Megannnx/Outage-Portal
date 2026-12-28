@@ -22,7 +22,7 @@ export async function queueInternal(db: Tx, m: InternalMessage) {
   }
   await enqueue(db, {
     kind: "internal_notify", runAt: clock.now(), incidentId: m.incidentId ?? null, dedupeKey: `internal:${sha256(m.key)}`,
-    payload: { ...m, to, subject: `[INTERNAL] ${m.subject}` }, maxAttempts: 6,
+    payload: { ...m, to, subject: `[INTERNAL] ${m.subject}` }, maxAttempts: 14, // keeps trying for about 4 hours
   });
 }
 
@@ -47,19 +47,35 @@ export async function runInternalNotify(db: DB, payload: InternalMessage) {
     await raiseAlert(db, "adapter_config:smtp", "critical", `SMTP is not configured (${err}). Internal notifications cannot be sent.`);
     throw new DeliveryError(err, true);
   }
+  await resolveAlert(db, "adapter_config:smtp");
   const done = new Set((await db.select({ a: internalSends.address }).from(internalSends).where(eq(internalSends.messageKey, payload.key))).map((r) => r.a));
+  // One bad address must never stop the people after it: each address stands on its own.
+  const refused: string[] = [];
+  let retry: DeliveryError | null = null;
   for (const to of payload.to) {
     if (done.has(to)) continue; // already sent on an earlier attempt
-    await adapter.send({
-      deliveryId: sha256(`${payload.key}|${to}`).slice(0, 32), address: to, subject: payload.subject, text: payload.text,
-      html: `<pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${payload.text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`,
-      meta: { incidentReference: "", siteCode: "", audience: "internal", kind: "internal" },
-    });
+    try {
+      await adapter.send({
+        deliveryId: sha256(`${payload.key}|${to}`).slice(0, 32), address: to, subject: payload.subject, text: payload.text,
+        html: `<pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${payload.text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`,
+        meta: { incidentReference: "", siteCode: "", audience: "internal", kind: "internal" },
+      });
+    } catch (e) {
+      const de = e instanceof DeliveryError ? e : new DeliveryError((e as Error).message, true);
+      if (de.transient) retry = de; else refused.push(`${to} (${de.message})`);
+      if (de.accountWide) break; // login or server trouble: nobody else would get it now either
+      continue;
+    }
+    done.add(to);
     await db.insert(internalSends).values({ messageKey: payload.key, address: to, sentAt: clock.now() }).onConflictDoNothing();
   }
   await resolveAlert(db, `internal_no_recipients:${payload.key}`);
-  if (payload.dispatchId) {
+  if (payload.dispatchId && done.size) {
     await db.update(technicianDispatches).set({ status: "sent", sentAt: clock.now() })
       .where(and(eq(technicianDispatches.id, payload.dispatchId), eq(technicianDispatches.status, "requested")));
   }
+  const problem = [refused.length ? `refused for ${refused.join(", ")}` : "", retry ? `retrying after: ${retry.message}` : ""].filter(Boolean).join("; ");
+  if (problem) await raiseAlert(db, `internal_failed:${payload.key}`, done.size ? "warning" : "critical", `"${payload.subject}" reached ${done.size} of ${payload.to.length} people (${problem})`, payload.incidentId);
+  else await resolveAlert(db, `internal_failed:${payload.key}`);
+  if (retry) throw retry; // the job runs again, for the people who have not had it yet
 }

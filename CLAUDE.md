@@ -35,22 +35,23 @@ This is the network outage communications portal for ATEC's FSN and FMAS fibre n
 
 ## Rules: do not break these
 
-1. **Never name a backhaul provider, alias, Connexifi or circuit ID in anything sent to clients.** `src/server/comms/privacy.ts` enforces this, including on the final rendered message. There is deliberately no provider placeholder.
+1. **Never name a backhaul provider, alias, Connexifi or circuit ID in anything sent to clients.** `src/server/comms/privacy.ts` enforces this (circuit IDs come from each site's *Circuit / reference*), including on the final rendered message. There is deliberately no provider placeholder.
 2. **Resident safety lock (`settings.residentDelivery`):** `off`, then `test` (test account codes only), then `live`. Nothing may reach residents while it is `off`; the lock is re-checked at send time.
 3. **Template wording is frozen once submitted,** and a database trigger enforces it. To change wording, create a new version, then submit it; it must be approved by an administrator who did not write, edit or submit it.
 4. **`audit_logs` and `technical_updates` are append-only** (triggers), and the audit log is hash-chained.
 5. **Customer wording comes only from approved templates and the admin vocabularies.** Extraction never writes customer text; the RFO is free text that Technical confirms.
 6. **Never ask for, print or decrypt secrets.** Megan enters passwords and app passwords on the server herself (scripts prompt for them without echoing). Integration tokens are generated and stored in the database, and shown to admins in Admin › System.
-7. **NetXMS 5.0.8 crashes on scripted object queries** (it did on 17 Nov 2026). Send only plain filter expressions to `POST /v1/objects/query`, otherwise single `GET /v1/objects/{id}` and `GET /v1/alarms`, spaced out with timeouts. `src/server/integrations/netxms/client.ts` refuses anything else. For one-off bulk exports, read the NetXMS database on netxms5 read-only instead of the API.
+7. **NetXMS 5.0.8 crashes on scripted object queries** (it did on 17 Nov 2026). Send only plain filter expressions to `POST /v1/objects/query`, otherwise single `GET /v1/objects/{id}`, `GET /v1/alarms` and `GET /v1/alarms/{id}`, spaced out with timeouts. Note: on 5.0.8 the `GET /v1/alarms` list is a summary (id, severity, state, source, message, lastChangeTime) without the event code — the portal fetches `/v1/alarms/{id}` for alarms on main routers to get it. `src/server/integrations/netxms/client.ts` refuses anything else. For one-off bulk exports, read the NetXMS database on netxms5 read-only instead of the API.
 8. **Every behaviour change gets a test.** The tests run against real Postgres.
 9. **Keep docs in step with behaviour.** Update `docs/*.md` and this file when things change.
 
 ## Still open before go-live (Dec 2026)
 
-- Users: second administrator, Service Desk and Technical users (all with two-factor); approve the pending templates.
-- ISP and internal (NOC, management, `DISPATCH_EMAILS`) contacts.
+- Users: 6 Service Desk and 5 Technical accounts created 22 Dec 2026 without passwords; Megan sends each a one-time setup link (Admin › Users › Setup link) only when she is ready. Approve the pending templates (JP).
+- ISP contacts loaded 21 Dec 2026 (generic NOC/support mailboxes only); Clear Access email still to come. Internal contacts set 22 Dec 2026: Tumelo is on the first "cause not confirmed" and "RFO overdue" escalations (on top of the roles), and `DISPATCH_EMAILS` is support@fibresuburb.co.za and desk@atec.co.za.
 - Wave: collector build, API key, resident test.
-- About 70 sites have no NetXMS main router linked yet, so their outages are not detected.
-- Daily port report: recipients and scope (it is shown in the portal only, not emailed).
+- 37 sites have no NetXMS main router (no SR in NetXMS yet; the NOC is checking), so their outages are not detected.
+- Daily port report: recipients (shown in the portal only, not emailed). FSN Networks and GAIA Fibonacci are excluded (`netxmsReportExcludeSites`).
+- Incidents before 21 Dec 2026 were the capture-mode test period: their RFOs were waived.
 - Off-server backups; HTTPS (kept on internal HTTP for now).
 - Go live: Admin › System readiness green → `DELIVERY_MODE=live` → drill → residents `live` after the Wave test.

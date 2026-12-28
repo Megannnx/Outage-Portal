@@ -71,14 +71,14 @@ Configuration lives in `/opt/atec-outage-portal/.env` (SMTP, client API, deliver
 | What | How |
 |---|---|
 | Portal health | `GET https://<domain>/api/health` returns **200** when the database and workers are fine, **503** when not. Add it to **NetXMS** as an HTTP check (or to any uptime monitor) and alert on non-200. |
-| Self-healing | Cron runs `atec-portal watchdog` every 5 min. It restarts services if unhealthy, or the worker if its heartbeat is stale, and logs to syslog: `journalctl -t atec-portal`. |
+| Self-healing | Cron runs `atec-portal watchdog` every 5 min. It restarts services if unhealthy, or only the worker if its heartbeat is stale, and logs to syslog: `journalctl -t atec-portal`. It does nothing while a restore, import or update is busy. |
 | Container restarts | Every service has `restart: unless-stopped`. The web container also has a Docker health check. |
 | In-app | The header shows the worker/live status; the bell lists alerts; **Admin › System health** shows integrations, the queue, dead jobs and the audit-log integrity check. |
 | VM | Monitor CPU, RAM, disk (alert above 80 %) and the age of the newest file in `/opt/atec-outage-portal/backups` with your usual NetXMS agent. |
 
 ## 5. Backups
 
-A nightly `pg_dump` goes to `/opt/atec-outage-portal/backups` and is kept for 30 days (`BACKUP_KEEP_DAYS`).
+A nightly `pg_dump` goes to `/opt/atec-outage-portal/backups` and is kept for 30 days (`BACKUP_KEEP_DAYS`). If one fails, it is retried every hour and the portal shows a critical alert.
 
 **Copy these off the VM**, for example with a nightly `rsync`/`rclone` to another server or to cloud storage. Also keep a copy of `/opt/atec-outage-portal/.env` in your password vault: without `APP_ENCRYPTION_KEY`, users must re-enrol two-factor.
 

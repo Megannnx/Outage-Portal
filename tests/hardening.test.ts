@@ -67,6 +67,40 @@ describe("Password or two-factor reset signs the person out", () => {
   });
 });
 
+describe("Partial admin updates", () => {
+  it("change only the fields that were sent, never resetting the others to their defaults", async () => {
+    const [rule] = await w.db.insert(s.escalationRules).values({ trigger: "rfo_overdue", level: 5, afterMinutes: 1440, notifyRoles: ["technical"], notifyTeam: true, window: "business_hours", description: "RFO outstanding 24h" }).returning();
+    const after = await updateResource(w.db, w.admin, "escalation-rules", rule.id, { notifyEmails: ["tumelo@atec.test"] });
+    expect(after).toEqual({ ...rule, notifyEmails: ["tumelo@atec.test"] });
+  });
+
+  it("a password reset does not reactivate a deactivated user", async () => {
+    await w.db.update(s.users).set({ active: false }).where(eq(s.users.id, w.tech.id!));
+    await updateResource(w.db, w.admin, "users", w.tech.id!, { password: "a-new-long-password-123" });
+    const [u] = await w.db.select().from(s.users).where(eq(s.users.id, w.tech.id!));
+    expect(u.active).toBe(false);
+  });
+});
+
+describe("Dispatch e-mail addresses", () => {
+  it("every address in DISPATCH_EMAILS receives the dispatch", async () => {
+    const old = process.env.DISPATCH_EMAILS;
+    process.env.DISPATCH_EMAILS = "support@fibre.test,desk@atec.test";
+    try {
+      await down(w.db, "1001");
+      await run(w.db, 4);
+      const inc = await incidentFor(w.db, w.dwv.id);
+      await createDispatch(w.db, w.desk, { incidentId: inc.id });
+      const queued = (await w.db.select().from(s.jobs).where(eq(s.jobs.kind, "internal_notify"))).map((j) => j.payload as { subject: string; to: string[] });
+      const dispatch = queued.filter((p) => p.subject.includes("URGENT DISPATCH"));
+      expect(dispatch).toHaveLength(1);
+      expect(dispatch[0].to).toEqual(expect.arrayContaining(["support@fibre.test", "desk@atec.test"]));
+    } finally {
+      if (old === undefined) delete process.env.DISPATCH_EMAILS; else process.env.DISPATCH_EMAILS = old;
+    }
+  });
+});
+
 describe("Dispatch acknowledgement links", () => {
   it("stop working after the expiry period", async () => {
     await down(w.db, "1001");

@@ -41,7 +41,8 @@ export async function login(email: string, password: string) {
   const db = getDb();
   const [u] = await db.select().from(users).where(sql`lower(${users.email}) = lower(${email})`);
   const generic = new AppError("invalid_login", "Incorrect email or password", 401);
-  if (!u || !u.active) { await bcrypt.compare(password, dummyHash()); throw generic; } // equal timing for unknown users
+  // Equal timing for unknown users, deactivated users and accounts still waiting for their setup link.
+  if (!u || !u.active || u.passwordHash.startsWith("!")) { await bcrypt.compare(password, dummyHash()); throw generic; }
   if (u.lockedUntil && u.lockedUntil > new Date()) throw new AppError("locked", "Too many failed attempts. Try again in a few minutes.", 429);
   if (!(await bcrypt.compare(password, u.passwordHash))) {
     const fails = u.failedLogins + 1;

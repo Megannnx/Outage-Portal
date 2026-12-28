@@ -1,10 +1,10 @@
 /**
- * Server-Sent Events change feed. Each connection polls a cheap fingerprint of
- * operational state every 3 s and pushes "changed" when it moves; clients then
- * refetch. Survives proxies, needs no extra infrastructure.
+ * Old change feed, replaced by /api/changes on 22 Dec 2026 (one open connection per tab froze
+ * browsers with six tabs). Kept only so tabs opened before that keep updating until they are
+ * refreshed; nothing in the current pages uses it. Safe to delete in a later release.
  */
-import { sql } from "drizzle-orm";
 import { getDb } from "@/server/db/client";
+import { changeMark } from "@/server/live";
 import { requireUser } from "@/server/auth/session";
 import { errorResponse } from "@/server/api";
 export const dynamic = "force-dynamic";
@@ -20,12 +20,7 @@ export async function GET(req: Request) {
       const send = (event: string, data: string) => { try { controller.enqueue(enc.encode(`event: ${event}\ndata: ${data}\n\n`)); } catch { /* closed */ } };
       const check = async () => {
         try {
-          const r = await db.execute(sql`select
-            (select coalesce(max(updated_at)::text,'') from incidents) || '|' ||
-            (select coalesce(max(id),0)::text from timeline_entries) || '|' ||
-            (select count(*)::text from system_alerts where resolved_at is null) || '|' ||
-            (select coalesce(max(updated_at)::text,'') from communication_deliveries) as fp`);
-          const fp = (r.rows[0] as { fp: string }).fp;
+          const fp = await changeMark(db);
           if (fp !== last) { last = fp; send("changed", JSON.stringify({ at: Date.now() })); }
           else send("ping", "1");
         } catch { send("error", "db"); }

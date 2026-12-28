@@ -75,9 +75,15 @@ export async function updateDraft(db: DB, actor: Actor, input: { versionId: stri
   await audit(db, actor, "template.draft_updated", "template_version", v.id, { subject: v.subject, body: v.body }, { subject: input.subject, body: input.body });
 }
 
-export async function submitForApproval(db: DB, actor: Actor, versionId: string) {
-  const { v, t } = await loadVersion(db, versionId);
+/** `edits` = what the author has on screen: saved first, so the wording approved is the wording they saw. */
+export async function submitForApproval(db: DB, actor: Actor, versionId: string, edits?: { subject: string; body: string; changeNote?: string }) {
+  let { v, t } = await loadVersion(db, versionId);
   if (v.status !== "draft") throw badRequest("Only drafts can be submitted");
+  if (edits && (edits.subject !== v.subject || edits.body !== v.body || (edits.changeNote ?? v.changeNote) !== v.changeNote)) {
+    await assertNoPrivateTerms(db, `${edits.subject}\n${edits.body}`, "This wording");
+    await updateDraft(db, actor, { versionId, ...edits });
+    ({ v, t } = await loadVersion(db, versionId));
+  }
   const check = checkTemplate(t.kind, v.subject, v.body);
   if (!check.ok) throw badRequest(check.errors.join("; "), check);
   await assertNoPrivateTerms(db, `${v.subject}\n${v.body}`, "This wording");

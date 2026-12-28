@@ -13,7 +13,7 @@ import { enqueue } from "../../scheduler/jobs";
 import { clock, addMinutes } from "../../lib/clock";
 import { getNetxmsClient } from "./client";
 import { pollNetxmsAlarms } from "./alarms";
-import { maybeScheduleDailyReport } from "./port-report";
+import { maybeScheduleDailyReport, recoverStuckReports } from "./port-report";
 
 /** True for at most one caller per `seconds` (lease row in integration_health). */
 async function takeLease(db: DB, key: string, seconds: number): Promise<boolean> {
@@ -34,7 +34,7 @@ export async function runNetxmsSweep(db: DB) {
     try { await pollNetxmsAlarms(db, client); }
     catch (e) { console.error("[netxms] alarm poll failed:", (e as Error).message); }
   }
-  try { await maybeScheduleDailyReport(db, s); }
+  try { await recoverStuckReports(db); await maybeScheduleDailyReport(db, s); }
   catch (e) { console.error("[netxms] scheduling the port report failed:", (e as Error).message); }
   const [lastOk] = await db.select().from(netxmsScans).where(eq(netxmsScans.status, "done")).orderBy(desc(netxmsScans.startedAt)).limit(1);
   const [latest] = await db.select().from(netxmsScans).orderBy(desc(netxmsScans.startedAt)).limit(1);

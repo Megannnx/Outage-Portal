@@ -1,6 +1,6 @@
 /**
- * Backhaul providers are private: their names must never appear in anything
- * sent to residents or ISPs. Customer wording comes from approved templates,
+ * Backhaul providers and circuit numbers are private: they must never appear in
+ * anything sent to residents or ISPs. Customer wording comes from approved templates,
  * the cause/fault vocabularies and the verified RFO, so those are checked here
  * before they can be saved, approved or sent.
  */
@@ -11,10 +11,16 @@ import type { Tx } from "../db/client";
 /** Contract intermediaries that are also kept private. */
 const ALWAYS_PRIVATE = ["Connexifi", "Connexify", "Gaia"];
 
+/** A site's circuit reference, whole and in parts ("FTX12345 / LIT-778" also blocks "FTX12345"). Plain words are left alone. */
+export function circuitTerms(ref: string): string[] {
+  return [ref, ...ref.split(/[\s,;|/]+/)].map((t) => t.trim()).filter((t) => /\d/.test(t) && t.length >= (/^\d+$/.test(t) ? 6 : 5));
+}
+
 export async function privateTerms(db: Tx): Promise<string[]> {
   const provs = await db.select({ name: backhaulProviders.name, publicName: backhaulProviders.publicName, aliases: backhaulProviders.aliases }).from(backhaulProviders);
   const terms = new Set<string>(ALWAYS_PRIVATE);
   for (const p of provs) for (const t of [p.name, p.publicName, ...(p.aliases ?? [])]) if (t && t.trim().length >= 3) terms.add(t.trim());
+  for (const s of await db.select({ ref: sites.circuitRef }).from(sites)) for (const t of circuitTerms(s.ref ?? "")) terms.add(t);
   return [...terms];
 }
 
@@ -41,5 +47,5 @@ export function findPrivateTerm(text: string, terms: string[], allowed: string[]
 
 export async function assertNoPrivateTerms(db: Tx, text: string, what: string) {
   const hit = findPrivateTerm(text, await privateTerms(db), await siteNamePhrases(db));
-  if (hit) throw badRequest(`${what} mentions "${hit}". Backhaul providers are kept private and must not appear in client communications — please reword.`);
+  if (hit) throw badRequest(`${what} mentions "${hit}". Backhaul providers and circuit numbers are kept private and must not appear in client communications — please reword.`);
 }

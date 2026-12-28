@@ -8,7 +8,7 @@ import { DeliveryError, type DeliveryAdapter, type OutboundMessage, type SendRes
 
 export const captured: OutboundMessage[] = [];
 /** Tests can make the next N sends fail. */
-export const captureControl = { failNext: 0, transient: true };
+export const captureControl = { failNext: 0, transient: true, accountWide: false };
 
 export function captureAdapter(channel: "client_api" | "smtp"): DeliveryAdapter {
   return {
@@ -18,7 +18,7 @@ export function captureAdapter(channel: "client_api" | "smtp"): DeliveryAdapter 
     async send(msg: OutboundMessage): Promise<SendResult> {
       if (captureControl.failNext > 0) {
         captureControl.failNext--;
-        throw new DeliveryError("Simulated provider failure (capture mode)", captureControl.transient, "simulated");
+        throw new DeliveryError("Simulated provider failure (capture mode)", captureControl.transient, "simulated", captureControl.accountWide);
       }
       captured.push(msg);
       return { status: "accepted", providerMessageId: `capture:${msg.deliveryId}` };

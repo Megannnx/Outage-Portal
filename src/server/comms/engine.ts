@@ -26,6 +26,7 @@ import { addTimeline } from "../incidents/timeline";
 import { getAdapter, DeliveryError } from "./adapters";
 import { heldForWave } from "../integrations/wave";
 import { findPrivateTerm, privateTerms, siteNamePhrases } from "./privacy";
+import { sha256 } from "../lib/crypto";
 
 export type Purpose = "initial" | "cause" | "technical" | "periodic" | "restoration" | "final";
 const OUTAGE_PURPOSES: Purpose[] = ["initial", "cause", "technical", "periodic"];
@@ -41,7 +42,7 @@ export interface CommRequest {
   idempotencyBase: string;
   triggeredBy?: string | null;
   technicalUpdateId?: string | null;
-  /** self: this site's ISPs · group: one message covering every site in the group · skip */
+  /** self: this site's ISPs · group: every active site in the group, each ISP told only about the sites it serves · skip */
   isp?: "self" | "group" | "skip";
   residents?: boolean;
   extraVars?: Vars;
@@ -140,7 +141,46 @@ async function plan(db: Tx, audience: "resident" | "isp", siteIds: string[]): Pr
   return out.filter((d) => { const k = `${d.channel}|${d.address}`; if (seen.has(k)) return false; seen.add(k); return true; });
 }
 
+const listed = (xs: string[]) => (xs.length < 2 ? xs[0] ?? "" : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/**
+ * ISP messages for linked outages. Each contact gets one message naming exactly the affected
+ * sites that ISP serves; contacts with the same set of sites share a message. The names go
+ * into {{estate_name}}, {{site_name}} and {{incident_reference}}, so every template works.
+ */
+async function groupIspMessages(db: Tx, inc: Incident, site: Site): Promise<Audience[]> {
+  const members = await db.select({ i: incidents, site: sites }).from(incidents).innerJoin(sites, eq(sites.id, incidents.siteId))
+    .where(and(eq(incidents.groupId, inc.groupId!), eq(incidents.phase, "active"))).orderBy(incidents.outageStartedAt, incidents.reference);
+  if (!members.some((m) => m.i.id === inc.id)) members.unshift({ i: inc, site });
+  const byAddress = new Map<string, { p: PlannedDelivery; at: number[] }>();
+  for (const [k, m] of members.entries()) for (const p of await plan(db, "isp", [m.site.id])) {
+    const e = byAddress.get(p.address);
+    if (!e) byAddress.set(p.address, { p, at: [k] });
+    else { e.at.push(k); if (e.p.suppressed && !p.suppressed) e.p = p; }
+  }
+  if (!byAddress.size) return [{ aud: "isp", siteIds: [site.id], extra: {}, groupId: inc.groupId }]; // reported as "no recipients"
+  const bySites = new Map<string, { at: number[]; planned: PlannedDelivery[] }>();
+  for (const { p, at } of byAddress.values()) {
+    const g = bySites.get(at.join());
+    if (g) g.planned.push(p); else bySites.set(at.join(), { at, planned: [p] });
+  }
+  return [...bySites.values()].map(({ at, planned }) => {
+    const ms = at.map((k) => members[k]);
+    const names = [...new Set(ms.map((m) => m.site.name))];
+    return {
+      aud: "isp" as const, siteIds: ms.map((m) => m.site.id), groupId: inc.groupId, planned,
+      keySuffix: `:${sha256(ms.map((m) => m.i.id).sort().join()).slice(0, 12)}`,
+      extra: {
+        site_name: listed(names), estate_name: listed([...new Set(ms.map((m) => m.site.estate || m.site.name))]),
+        affected_sites: names.join(", "), incident_reference: ms.map((m) => m.i.reference).join(", "),
+      },
+    };
+  });
+}
+
 // ───────────────────────────── Create ─────────────────────────────
+
+interface Audience { aud: "resident" | "isp"; siteIds: string[]; extra: Vars; groupId: string | null; planned?: PlannedDelivery[]; keySuffix?: string }
 
 export async function createCommunications(db: Tx, req: CommRequest): Promise<CreatedComm[]> {
   const settings = await getSettings(db);
@@ -149,18 +189,11 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
   const [site] = await db.select().from(sites).where(eq(sites.id, inc.siteId));
   const created: CreatedComm[] = [];
 
-  const audiences: { aud: "resident" | "isp"; siteIds: string[]; extra: Vars; groupId: string | null }[] = [];
+  const audiences: Audience[] = [];
   if (req.residents !== false) audiences.push({ aud: "resident", siteIds: [site.id], extra: {}, groupId: null });
   const ispMode = req.isp ?? "self";
   if (ispMode === "self") audiences.push({ aud: "isp", siteIds: [site.id], extra: {}, groupId: null });
-  if (ispMode === "group" && inc.groupId) {
-    const members = await db.select({ siteId: incidents.siteId, name: sites.name }).from(incidents)
-      .innerJoin(sites, eq(sites.id, incidents.siteId))
-      .where(and(eq(incidents.groupId, inc.groupId), inArray(incidents.phase, ["validating", "active", "restoring"])));
-    const ids = [...new Set([site.id, ...members.map((m) => m.siteId)])];
-    const names = [...new Set([site.name, ...members.map((m) => m.name)])].sort();
-    audiences.push({ aud: "isp", siteIds: ids, extra: { affected_sites: names.join(", ") }, groupId: inc.groupId });
-  }
+  if (ispMode === "group" && inc.groupId) audiences.push(...await groupIspMessages(db, inc, site));
 
   // Last line of defence for provider privacy: the final rendered text is checked, not only
   // the wording when it was saved (a provider or alias may have been added since, and
@@ -180,11 +213,11 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
     const leaked = findPrivateTerm(`${sel.subject}\n${sel.body}`, terms, allowed);
     if (leaked) {
       await raiseAlert(db, `private_term:${inc.id}:${sel.kind}:${a.aud}`, "critical",
-        `"${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"} was blocked: the message would name a backhaul provider ("${leaked}"). Fix the template, cause or fault wording.`, inc.id);
-      await addTimeline(db, inc.id, "communication", `Blocked "${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"}: it would name a backhaul provider`, null, { templateVersionId: sel.version.id });
+        `"${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"} was blocked: the message would name a backhaul provider or circuit ("${leaked}"). Fix the template, cause or fault wording.`, inc.id);
+      await addTimeline(db, inc.id, "communication", `Blocked "${kindDef(sel.kind).label}" to ${a.aud === "isp" ? "ISPs" : "residents"}: it would name a backhaul provider or circuit`, null, { templateVersionId: sel.version.id });
       continue;
     }
-    const key = `${req.idempotencyBase}:${a.aud}`;
+    const key = `${req.idempotencyBase}:${a.aud}${a.keySuffix ?? ""}`;
     const [comm] = await db.insert(communications).values({
       incidentId: inc.id, groupId: a.groupId, kind: sel.kind, requestedKind: req.requestedKind, audience: a.aud,
       purpose: req.purpose, templateVersionId: sel.version.id, subject: sel.subject, body: sel.body,
@@ -193,14 +226,14 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
     }).onConflictDoNothing({ target: communications.idempotencyKey }).returning();
     if (!comm) continue; // already created by an earlier attempt — idempotent
 
-    let planned = await plan(db, a.aud, a.siteIds);
+    let planned = a.planned ?? await plan(db, a.aud, a.siteIds);
     // Resident safety lock: until go-live, real residents are never contacted.
     let lockedReason: string | null = null;
     if (a.aud === "resident" && settings.residentDelivery !== "live") {
       lockedReason = settings.residentDelivery === "test" ? "Resident test mode — real residents are not contacted" : "Resident sending is locked until go-live (Admin › Settings)";
       planned = planned.map((p) => ({ ...p, suppressed: p.suppressed ?? lockedReason }));
       if (settings.residentDelivery === "test")
-        for (const code of settings.residentTestAccounts) planned.push({ channel: "client_api", address: `account:${code}`, recipientId: null, ispId: null, suppressed: null });
+        for (const code of new Set(settings.residentTestAccounts)) planned.push({ channel: "client_api", address: `account:${code}`, recipientId: null, ispId: null, suppressed: null });
     }
     if (planned.length) {
       await db.insert(communicationDeliveries).values(planned.map((p) => ({
@@ -226,17 +259,41 @@ export async function createCommunications(db: Tx, req: CommRequest): Promise<Cr
   return created;
 }
 
-/** Cancel queued outage messages that nobody has received yet (cause corrections, restoration). */
+/**
+ * Part of an outage message has gone out and the rest is now out of date (link restored, cause
+ * corrected): stop the copies still waiting, so nobody reads "still down" after "restored".
+ * Copies being sent at this moment are left to finish.
+ */
+async function stopRemainingCopies(db: Tx, c: typeof communications.$inferSelect, ds: (typeof communicationDeliveries.$inferSelect)[], waiting: string[], reason: string) {
+  if (!waiting.length) return;
+  const now = clock.now();
+  await db.update(communicationDeliveries).set({ status: "cancelled", error: reason, updatedAt: now }).where(inArray(communicationDeliveries.id, waiting));
+  await resolveAlert(db, `delivery_retry:${c.id}`);
+  await addTimeline(db, c.incidentId, "communication", `Stopped ${waiting.length} waiting ${waiting.length === 1 ? "copy" : "copies"} of "${kindDef(c.kind).label}" to ${c.audience === "isp" ? "ISPs" : "residents"}: ${reason}`, null, { communicationId: c.id });
+  const rest = ds.filter((d) => !waiting.includes(d.id));
+  if (rest.some((d) => d.status === "sending")) return; // whoever is sending it settles the message
+  const failed = rest.filter((d) => ["failed", "bounced"].includes(d.status)).length;
+  await db.update(communications).set({ status: failed ? "partially_failed" : "sent", sentAt: c.sentAt ?? now }).where(eq(communications.id, c.id));
+  if (failed) await raiseAlert(db, `delivery_failed:${c.id}`, "warning", `"${kindDef(c.kind).label}" to ${c.audience === "isp" ? "ISPs" : "residents"}: ${failed} delivery(ies) failed`, c.incidentId);
+  if (c.purpose === "initial")
+    await db.update(incidents).set({ firstCommAt: sql`coalesce(${incidents.firstCommAt}, ${(c.sentAt ?? now).toISOString()}::timestamptz)` }).where(eq(incidents.id, c.incidentId));
+}
+
+/** Cancel queued outage messages, or the copies of them, that nobody has received yet (cause corrections, restoration). */
 export async function cancelUnsentCommunications(db: Tx, incidentId: string, purposes: Purpose[], reason: string, exceptIds: string[] = []) {
   const rows = await db.select().from(communications).where(and(
     eq(communications.incidentId, incidentId), inArray(communications.purpose, purposes), inArray(communications.status, ["queued", "sending"])));
   for (const c of rows) {
     if (exceptIds.includes(c.id)) continue;
     const ds = await db.select().from(communicationDeliveries).where(eq(communicationDeliveries.communicationId, c.id));
-    if (ds.some((d) => ["accepted", "delivered", "sending"].includes(d.status))) continue; // already partly out — let it finish
+    if (ds.some((d) => ["accepted", "delivered", "sending"].includes(d.status))) {
+      await stopRemainingCopies(db, c, ds, ds.filter((d) => ["pending", "deferred"].includes(d.status)).map((d) => d.id), reason);
+      continue;
+    }
     await db.update(communicationDeliveries).set({ status: "cancelled", error: reason, updatedAt: clock.now() })
       .where(and(eq(communicationDeliveries.communicationId, c.id), inArray(communicationDeliveries.status, ["pending", "deferred"])));
     await db.update(communications).set({ status: "cancelled", cancelledReason: reason }).where(eq(communications.id, c.id));
+    await resolveAlert(db, `delivery_retry:${c.id}`);
     await addTimeline(db, incidentId, "communication", `Cancelled unsent "${c.kind}" to ${c.audience}: ${reason}`, null, { communicationId: c.id });
   }
 }
@@ -283,10 +340,17 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
     const ds = await tx.select().from(communicationDeliveries).where(eq(communicationDeliveries.communicationId, c.id));
     const anyOut = ds.some((d) => ["accepted", "delivered"].includes(d.status));
     // Never send a stale "still down" message once the link is confirmed restored.
-    if (OUTAGE_PURPOSES.includes(c.purpose as Purpose) && ["awaiting_rfo", "resolved", "interruption"].includes(inc.phase) && !anyOut) {
+    const tooLate = OUTAGE_PURPOSES.includes(c.purpose as Purpose) && ["awaiting_rfo", "resolved", "interruption"].includes(inc.phase);
+    if (tooLate && anyOut) {
+      const cut = clock.now().getTime() - LEASE_MS;
+      const waiting = ds.filter((d) => ["pending", "deferred"].includes(d.status) || (d.status === "sending" && !heldForWave(d) && (d.lastAttemptAt?.getTime() ?? 0) < cut)).map((d) => d.id);
+      if (waiting.length) { await stopRemainingCopies(tx, c, ds, waiting, "Link restored before this copy was sent"); return null; }
+    }
+    if (tooLate && !anyOut) {
       await tx.update(communicationDeliveries).set({ status: "cancelled", error: "Incident restored before send", updatedAt: clock.now() })
         .where(and(eq(communicationDeliveries.communicationId, c.id), inArray(communicationDeliveries.status, ["pending", "deferred", "sending"])));
       await tx.update(communications).set({ status: "cancelled", cancelledReason: "Link restored before this update was sent" }).where(eq(communications.id, c.id));
+      await resolveAlert(tx, `delivery_retry:${c.id}`);
       await addTimeline(tx, inc.id, "communication", `Cancelled "${kindDef(c.kind).label}" to ${c.audience}: link restored before it was sent`);
       return null;
     }
@@ -306,6 +370,7 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
         const reason = residentLockReason(settings, { channel: "client_api", address: "list:" }) ?? "Resident sending is locked";
         await tx.update(communications).set({ status: "cancelled", cancelledReason: reason }).where(eq(communications.id, c.id));
         await addTimeline(tx, inc.id, "communication", `Held back "${kindDef(c.kind).label}" to residents: ${reason}`, null, { communicationId: c.id });
+        if (c.purpose === "final") await finaliseResolution(tx, inc.id);
         return null;
       }
     }
@@ -322,14 +387,24 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
   });
   if (!work) return;
 
+  // Trouble on our side (login refused, sending limit, server unreachable, not configured) is never the
+  // recipient's fault: it is retried. "Restored" and final messages have no later update to replace
+  // them, so for those the last retry step repeats for about a day.
+  const steps = settings.deliveryRetryMinutes.length;
+  const lasting = work.c.purpose === "restoration" || work.c.purpose === "final" ? 24 : 0;
+  const ourFault = new Map<string, string>(); // channel → error: the rest of the batch is not even tried
+  const outcome = (attempts: number, transient: boolean, accountWide: boolean) =>
+    transient && attempts <= steps + (accountWide ? lasting : 0) ? "deferred" as const : "failed" as const;
   for (const d of work.due) {
     const adapter = getAdapter(d.channel as "client_api" | "smtp");
     const cfgErr = adapter.configError(work.site.network);
     let status: "accepted" | "delivered" | "deferred" | "failed";
     let providerId: string | null = null, error: string | null = null;
     if (cfgErr) {
-      status = "failed"; error = `Not configured: ${cfgErr}`;
+      status = outcome(d.attempts, true, true); error = `Not configured: ${cfgErr}`;
       await raiseAlert(db, `adapter_config:${d.channel}`, "critical", `${d.channel === "smtp" ? "SMTP" : "Client API"} is not configured (${cfgErr}). Outage communications cannot be delivered.`);
+    } else if (ourFault.has(d.channel)) {
+      status = outcome(d.attempts, true, true); error = ourFault.get(d.channel)!;
     } else {
       try {
         const r = await adapter.send({
@@ -338,11 +413,15 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
         });
         status = r.status; providerId = r.providerMessageId ?? null;
         // Capture mode never reports an integration as healthy — it is not a live connection.
-        if (!adapter.isCapture) await healthOk(db, `delivery:${d.channel}`, d.channel === "smtp" ? "SMTP relay" : "Client communications API");
+        if (!adapter.isCapture) {
+          await healthOk(db, `delivery:${d.channel}`, d.channel === "smtp" ? "SMTP relay" : "Client communications API");
+          await resolveAlert(db, `adapter_config:${d.channel}`);
+        }
       } catch (e) {
         const de = e instanceof DeliveryError ? e : new DeliveryError((e as Error).message, true);
         error = de.message;
-        status = de.transient && d.attempts <= settings.deliveryRetryMinutes.length ? "deferred" : "failed";
+        status = outcome(d.attempts, de.transient, de.accountWide);
+        if (de.accountWide) ourFault.set(d.channel, de.message);
         if (!adapter.isCapture) await healthError(db, `delivery:${d.channel}`, d.channel === "smtp" ? "SMTP relay" : "Client communications API", de.message);
       }
     }
@@ -387,7 +466,11 @@ export async function deliverCommunication(db: DB, communicationId: string): Pro
   });
 }
 
-/** Close the incident once every final message has reached a terminal state with at least one accepted delivery. */
+/**
+ * Close the incident once every final message has reached a terminal state with at least one
+ * accepted delivery (or nobody to deliver to). Called wherever a final message settles: here,
+ * when Wave reports back, and right after it is created.
+ */
 export async function finaliseResolution(tx: Tx, incidentId: string) {
   const [inc] = await tx.select().from(incidents).where(eq(incidents.id, incidentId)).for("update");
   if (!inc || inc.phase !== "awaiting_rfo" || !["sent", "waived"].includes(inc.rfoStatus)) return;
@@ -399,6 +482,7 @@ export async function finaliseResolution(tx: Tx, incidentId: string) {
     return;
   }
   const now = clock.now();
+  await resolveAlert(tx, `final_failed:${incidentId}`);
   await tx.update(incidents).set({ phase: "resolved", status: "resolved", resolvedAt: now, updatedAt: now, version: sql`${incidents.version} + 1` }).where(eq(incidents.id, incidentId));
   const { recordTransition } = await import("../incidents/transitions");
   await recordTransition(tx, inc, "resolved", "resolved", "Final communication delivered");

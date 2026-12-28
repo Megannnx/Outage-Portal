@@ -24,6 +24,8 @@ export function TechnicalPanel({ d, onDone }: { d: Detail; onDone: () => void })
   const [ex, setEx] = useState<Extraction | null>(null);
   const [facts, setFacts] = useState<Facts>({});
   const [plan, setPlan] = useState<PreviewResp | null>(null);
+  /** The incident as it was when the update was read. Not the live-refreshed one, so a colleague's change is noticed. */
+  const [version, setVersion] = useState<number | null>(null);
   const [ack, setAck] = useState<Set<string>>(new Set());
   const [applyToGroup, setApplyToGroup] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -36,7 +38,7 @@ export function TechnicalPanel({ d, onDone }: { d: Detail; onDone: () => void })
     setErr(null); setBusy(true); setSent(null);
     try {
       const r = await api<PreviewResp>(`/api/incidents/${d.incident.id}/technical-preview`, { body: { text } });
-      setEx(r.extraction); setFacts(r.facts); setPlan(r); setAck(new Set());
+      setEx(r.extraction); setFacts(r.facts); setPlan(r); setVersion(r.version); setAck(new Set());
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }
   // Re-plan whenever the technician adjusts a fact.
@@ -55,14 +57,20 @@ export function TechnicalPanel({ d, onDone }: { d: Detail; onDone: () => void })
     setBusy(true); setErr(null);
     try {
       const r = await api<{ results: { communications: unknown[] }[] }>(`/api/incidents/${d.incident.id}/technical`, {
-        body: { text, facts: clean(facts), expectedVersion: d.incident.version, acknowledgedConflicts: [...ack], internalOnly, applyToGroup: !!d.group && applyToGroup },
+        body: { text, facts: clean(facts), expectedVersion: version ?? d.incident.version, acknowledgedConflicts: [...ack], internalOnly, applyToGroup: !!d.group && applyToGroup },
       });
       const n = r.results.reduce((a, x) => a + x.communications.length, 0);
       setSent(n ? `Update saved and ${n} approved message(s) queued for sending.` : "Update saved. No customer message was needed.");
       setText(""); setEx(null); setFacts({}); setPlan(null); onDone();
     } catch (e) {
-      setErr(e instanceof ApiError && e.status === 409 ? "Someone else updated this incident. Latest details loaded — check and submit again." : (e as Error).message);
-      if (e instanceof ApiError && e.status === 409) onDone();
+      if (e instanceof ApiError && e.status === 409) {
+        onDone();
+        try {
+          const r = await api<PreviewResp>(`/api/incidents/${d.incident.id}/technical-preview`, { body: { facts: clean(facts) } });
+          setPlan(r); setVersion(r.version);
+        } catch { /* the message below still applies; submitting again repeats the check */ }
+        setErr("This incident changed after you read this update. The latest details have been loaded — check the facts and the message, then submit again.");
+      } else setErr((e as Error).message);
     } finally { setBusy(false); }
   }
   const set = <K extends keyof Facts>(k: K, v: Facts[K]) => setFacts((f) => ({ ...f, [k]: v }));

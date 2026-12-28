@@ -10,11 +10,11 @@
  * that records the decision, the audit entry, the timeline and any outbound
  * communications together.
  */
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DB, Tx } from "../db/client";
 import {
-  backhaulProviders, causeConfirmations, causeOptions, correlationSuggestions, faultTypes, incidentGroups, incidents,
+  backhaulProviders, causeConfirmations, causeOptions, communications, correlationSuggestions, faultTypes, incidentGroups, incidents,
   rfoRecords, sites, technicalUpdates, technicianDispatches,
 } from "../db/schema";
 import { clock } from "../lib/clock";
@@ -22,7 +22,7 @@ import { conflict, badRequest, notFound } from "../lib/errors";
 import { audit, type Actor } from "../audit/audit";
 import { addTimeline } from "./timeline";
 import { refreshStatus, recordTransition } from "./transitions";
-import { createCommunications, scheduleNextUpdate, cancelUnsentCommunications, selectAndRender, buildVars, type CreatedComm } from "../comms/engine";
+import { createCommunications, scheduleNextUpdate, cancelUnsentCommunications, selectAndRender, buildVars, finaliseResolution, type CreatedComm } from "../comms/engine";
 import { getSettings } from "../domain/settings";
 import { extract } from "../extraction";
 import type { Extraction } from "../extraction/rules";
@@ -396,7 +396,37 @@ export async function submitRfo(db: DB, actor: Actor, input: { incidentId: strin
     if (!comms.length) throw badRequest("No published 'Final RFO' template is available — ask an administrator to publish one.");
     await tx.update(rfoRecords).set({ communicationId: comms[0].id }).where(eq(rfoRecords.id, rec.id));
     await resolveAlert(tx, `rfo_overdue:${inc.id}`);
+    await finaliseResolution(tx, inc.id); // nobody to send to: no delivery job will close it
     return { rfo: rec, communications: comms };
+  });
+}
+
+async function finalMessages(tx: Tx, incidentId: string) {
+  const all = await tx.select().from(communications).where(and(eq(communications.incidentId, incidentId), eq(communications.purpose, "final")));
+  return { all, sending: all.some((c) => ["queued", "sending"].includes(c.status)) };
+}
+
+/** The final message failed for everyone: send it again, to the contacts as they are now. */
+export async function resendFinal(db: DB, actor: Actor, input: { incidentId: string; expectedVersion?: number }) {
+  return db.transaction(async (tx) => {
+    const inc = await lockIncident(tx, input.incidentId, input.expectedVersion);
+    const { all, sending } = await finalMessages(tx, inc.id);
+    if (inc.phase !== "awaiting_rfo" || !all.length) throw badRequest("There is no failed final message to send again.");
+    if (sending) throw conflict("The final message is still being delivered. Wait for the result first.");
+    const failed = all.filter((c) => c.status === "failed");
+    const [rfo] = await tx.select().from(rfoRecords).where(eq(rfoRecords.incidentId, inc.id)).orderBy(desc(rfoRecords.enteredAt)).limit(1);
+    const comms = await createCommunications(tx, {
+      incidentId: inc.id, requestedKind: rfo ? "final_rfo" : "final_no_rfo", purpose: "final", idempotencyBase: `final:${inc.id}:resend:${all.length}`,
+      triggeredBy: actor.id, residents: failed.some((c) => c.audience === "resident"), ...(rfo ? { extraVars: { rfo: rfo.rfoText } } : {}),
+    });
+    if (!comms.length) throw badRequest("No published final template is available — ask an administrator to publish one.");
+    await tx.update(incidents).set(bump()).where(eq(incidents.id, inc.id));
+    await audit(tx, actor, "incident.final_resent", "incident", inc.id, null, { communications: comms.map((c) => c.id) });
+    await addTimeline(tx, inc.id, "rfo", "Final message sent again after it could not be delivered", actor);
+    await resolveAlert(tx, `final_failed:${inc.id}`);
+    for (const c of failed) await resolveAlert(tx, `delivery_failed:${c.id}`);
+    await finaliseResolution(tx, inc.id);
+    return { communications: comms };
   });
 }
 
@@ -404,18 +434,22 @@ export async function waiveRfo(db: DB, actor: Actor, input: { incidentId: string
   if (input.reason.trim().length < 10) throw badRequest("Give the authorised reason (at least 10 characters)");
   return db.transaction(async (tx) => {
     const inc = await lockIncident(tx, input.incidentId, input.expectedVersion);
-    if (inc.phase !== "awaiting_rfo" || inc.rfoStatus === "sent") throw badRequest("Only an incident awaiting RFO can be closed without one.");
-    await tx.update(incidents).set({ rfoStatus: "waived", rfoWaiverReason: input.reason.trim(), ...bump() }).where(eq(incidents.id, inc.id));
-    await audit(tx, actor, "incident.rfo_waived", "incident", inc.id, { rfoStatus: inc.rfoStatus }, { rfoStatus: "waived", reason: input.reason });
-    await addTimeline(tx, inc.id, "rfo", `RFO not required — authorised by ${actor.label}: ${input.reason.trim()}`, actor);
+    const { all: finals, sending } = await finalMessages(tx, inc.id);
+    if (inc.phase !== "awaiting_rfo" || sending) throw badRequest("Only an incident awaiting RFO, or one whose final message could not be delivered, can be closed this way.");
+    const rfoSent = inc.rfoStatus === "sent"; // the RFO exists, only its message failed: keep that on record
+    const rfoStatus = rfoSent ? "sent" as const : "waived" as const;
+    await tx.update(incidents).set({ rfoStatus, rfoWaiverReason: input.reason.trim(), ...bump() }).where(eq(incidents.id, inc.id));
+    await audit(tx, actor, "incident.rfo_waived", "incident", inc.id, { rfoStatus: inc.rfoStatus }, { rfoStatus, reason: input.reason });
+    await addTimeline(tx, inc.id, "rfo", `${finals.length ? "Closed without the final message" : "RFO not required"} — authorised by ${actor.label}: ${input.reason.trim()}`, actor);
     await resolveAlert(tx, `rfo_overdue:${inc.id}`);
-    if (input.sendFinal) {
+    await resolveAlert(tx, `final_failed:${inc.id}`);
+    if (input.sendFinal && !finals.length) {
       const comms = await createCommunications(tx, { incidentId: inc.id, requestedKind: "final_no_rfo", purpose: "final", idempotencyBase: `final:${inc.id}:waiver`, triggeredBy: actor.id });
-      if (comms.length) return { communications: comms };
+      if (comms.length) { await finaliseResolution(tx, inc.id); return { communications: comms }; }
     }
     const now = clock.now();
     await tx.update(incidents).set({ phase: "resolved", status: "resolved", resolvedAt: now, ...bump() }).where(eq(incidents.id, inc.id));
-    await recordTransition(tx, inc, "resolved", "resolved", "RFO waived by administrator", actor.id);
+    await recordTransition(tx, inc, "resolved", "resolved", finals.length ? "Closed by administrator: final message could not be delivered" : "RFO waived by administrator", actor.id);
     return { communications: [] };
   });
 }
@@ -460,7 +494,7 @@ export async function previewCause(db: DB, incidentId: string, causeKey: string)
   const sel = await selectAndRender(db, cause.templateKind, "resident", vars);
   return {
     cause: { key: cause.key, label: cause.label, requiresDispatch: cause.requiresDispatch, assignsTechnical: cause.assignsTechnical },
-    willSendNow: inc.phase === "active", phase: inc.phase, siteName: site.name,
+    version: inc.version, willSendNow: inc.phase === "active", phase: inc.phase, siteName: site.name,
     kind: sel.kind, subject: sel.subject, body: sel.body,
   };
 }

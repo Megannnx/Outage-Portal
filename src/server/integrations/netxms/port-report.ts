@@ -43,7 +43,7 @@ export interface PortRow {
   since: string; newToday: boolean;
 }
 export interface PortReportSummary {
-  container: string; sitesInContainer: number; sitesAffected: number; devicesAffected: number;
+  container: string; sitesInContainer: number; excludedSites?: string[]; sitesAffected: number; devicesAffected: number;
   problemPorts: number; newToday: number; interfacesChecked: number; apiCalls: number;
   recipients: string[]; delivery: string;
 }
@@ -78,11 +78,26 @@ export async function maybeScheduleDailyReport(db: DB, s?: Settings) {
   return id;
 }
 
+/** A report still "running" after this long was cut off (the worker restarted while making it). */
+const STUCK_MINUTES = 30;
+const cutOff = () => lt(netxmsPortReports.startedAt, addMinutes(clock.now(), -STUCK_MINUTES));
+
+/** Called from the worker sweep: make today's cut-off report again, and mark an older one as failed. */
+export async function recoverStuckReports(db: DB) {
+  const stuck = await db.update(netxmsPortReports).set({ status: "failed", error: "The worker stopped while this report was being made" })
+    .where(and(eq(netxmsPortReports.status, "running"), cutOff())).returning();
+  for (const r of stuck.filter((x) => x.reportDate === reportDate())) {
+    await db.update(netxmsPortReports).set({ status: "queued", error: null }).where(eq(netxmsPortReports.id, r.id));
+    await enqueue(db, { kind: "netxms_port_report", runAt: clock.now(), dedupeKey: `netxms-report:${r.reportDate}`, payload: { reportId: r.id }, maxAttempts: 6 });
+  }
+  return stuck.length;
+}
+
 /** "Run now" from the admin page: (re)builds today's report. */
 export async function requestPortReport(db: DB) {
   const date = reportDate();
   await db.insert(netxmsPortReports).values({ reportDate: date, trigger: "manual" })
-    .onConflictDoUpdate({ target: netxmsPortReports.reportDate, set: { status: "queued", error: null }, setWhere: sql`${netxmsPortReports.status} <> 'running'` });
+    .onConflictDoUpdate({ target: netxmsPortReports.reportDate, set: { status: "queued", error: null }, setWhere: or(sql`${netxmsPortReports.status} <> 'running'`, cutOff()) });
   const [row] = await db.select().from(netxmsPortReports).where(eq(netxmsPortReports.reportDate, date));
   await enqueue(db, { kind: "netxms_port_report", runAt: clock.now(), dedupeKey: `netxms-report:${date}`, payload: { reportId: row.id }, maxAttempts: 3 });
   return row;
@@ -91,7 +106,7 @@ export async function requestPortReport(db: DB) {
 export async function runPortReport(db: DB, client: NetxmsClient, reportId: string) {
   // Claim the report; a second worker that picks the job up while it is still running backs off.
   const [claimed] = await db.update(netxmsPortReports).set({ status: "running", startedAt: clock.now(), error: null })
-    .where(and(eq(netxmsPortReports.id, reportId), or(sql`${netxmsPortReports.status} <> 'running'`, lt(netxmsPortReports.startedAt, addMinutes(clock.now(), -30)))))
+    .where(and(eq(netxmsPortReports.id, reportId), or(sql`${netxmsPortReports.status} <> 'running'`, cutOff())))
     .returning();
   if (!claimed) return null;
   const callsBefore = client.calls;
@@ -112,17 +127,19 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
       for (const r of rows) found.push({ id: r.object.id, problem, fields: r.fields });
     }
 
+    const excluded = new Set(settings.netxmsReportExcludeSites.map(normName));
     const out: PortRow[] = [];
     const inScope: { id: number; problem: Problem; nodeId: number }[] = [];
     for (const f of found) {
       const path = await pathTo(db, client, f.id, containerId);
       if (!path || path.length < 3) continue; // not under Managed Networks
-      const iface = await getObject(db, client, f.id, 20 * HOUR); // fresh port details daily
       const siteId = path[path.length - 2];
       const chainObjs = new Map((await db.select().from(netxmsObjects).where(inArray(netxmsObjects.id, path))).map((o) => [o.id, o]));
+      const site = chainObjs.get(siteId);
+      if (site && excluded.has(normName(site.name))) continue; // site not reported (before any further NetXMS calls)
+      const iface = await getObject(db, client, f.id, 20 * HOUR); // fresh port details daily
       const nodeId = path.slice(1).find((id) => chainObjs.get(id)?.class === "node") ?? path[1];
       const node = chainObjs.get(nodeId) ?? await getObject(db, client, nodeId);
-      const site = chainObjs.get(siteId);
       const d = iface.details as Record<string, any>;
       inScope.push({ id: f.id, problem: f.problem, nodeId });
       out.push({
@@ -151,13 +168,16 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
     for (const r of out) {
       const st = states.get(r.interfaceId);
       r.since = (st?.firstSeenAt ?? now).toISOString();
-      r.newToday = !!st && now.getTime() - st.firstSeenAt.getTime() < 24 * HOUR;
+      // By report day, not by hours: two daily runs are rarely exactly 24 hours apart.
+      r.newToday = !!st && reportDate(st.firstSeenAt) === claimed.reportDate;
     }
     out.sort((a, b) => a.site.localeCompare(b.site) || a.device.localeCompare(b.device) || a.port.localeCompare(b.port, undefined, { numeric: true }));
 
-    const sitesInContainer = Number(((await db.execute(sql`select count(*)::int as n from netxms_objects where class = 'container' and ${containerId} = any(parent_ids)`)).rows[0] as { n: number }).n);
+    const siteNames = (await db.execute(sql`select name from netxms_objects where class = 'container' and ${containerId} = any(parent_ids)`)).rows as { name: string }[];
+    const excludedSites = siteNames.filter((s) => excluded.has(normName(s.name))).map((s) => s.name);
+    const sitesInContainer = siteNames.length - excludedSites.length;
     const summary: PortReportSummary = {
-      container: container.name || settings.netxmsManagedNetworksName, sitesInContainer,
+      container: container.name || settings.netxmsManagedNetworksName, sitesInContainer, excludedSites,
       sitesAffected: new Set(out.map((r) => r.siteId)).size, devicesAffected: new Set(out.map((r) => r.deviceId)).size,
       problemPorts: out.length, newToday: out.filter((r) => r.newToday).length, interfacesChecked: checked, apiCalls: client.calls - callsBefore,
       recipients: settings.netxmsReportRecipients,
@@ -172,6 +192,8 @@ export async function runPortReport(db: DB, client: NetxmsClient, reportId: stri
     throw e;
   }
 }
+
+function normName(s: string): string { return s.trim().replace(/\s+/g, " ").toLowerCase(); }
 
 function fmtSpeed(v: unknown): string {
   const n = Number(v);

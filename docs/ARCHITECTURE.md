@@ -20,7 +20,7 @@ People only do four things: **confirm a cause**, **enter verified technical upda
 | Database | PostgreSQL 16 | Source of truth for incidents, schedules, communications, audit. Partial unique indexes and advisory locks give correctness guarantees cheaply. |
 | ORM / migrations | Drizzle + SQL migrations | Typed queries, plain SQL migrations reviewed in git. |
 | Job queue | **Postgres table + `FOR UPDATE SKIP LOCKED`** (not Redis) | Jobs commit atomically with the state change that created them. No "email scheduled for an incident that rolled back"; nothing lost if Redis restarts; one less system to run. Throughput needed is tiny (tens of jobs/min). |
-| Real-time | Server-Sent Events change feed | Works through proxies, no extra infra; clients refetch on change. |
+| Real-time | Each tab asks `/api/changes` every 3 s (15 s in the background) and refetches on change | Short requests: over plain HTTP a browser allows six connections per server for all tabs together, so one open stream per tab froze the portal. |
 | Email | SMTP (nodemailer) for ISPs + internal; HTTPS adapter for the client-base API | As specified by ATEC. Individual sends only. |
 | AI (optional) | Anthropic API, forced tool-call schema, verbatim-evidence check | Cross-checks deterministic extraction; never writes customer text. Portal is fully functional without it. |
 | Deploy | Docker Compose (db, migrate, web, worker×2, optional Caddy TLS, bounces, backup) | Self-hosted as requested. |
@@ -99,7 +99,7 @@ Correctness guarantees enforced by the database:
 4. The rendered text is **frozen** on the communication row (a later template edit never changes a queued message — edge case 20).
 5. Recipients are planned per audience: residents → the site's client-API distribution list; ISPs → each active contact of each ISP linked to the site, individually. Suppressed/invalid contacts are recorded as suppressed, not silently dropped.
 6. A durable `deliver_communication` job sends outside any DB transaction, records each attempt, retries transient failures (1, 3, 10, 30, 60 min — configurable), fails permanent errors, raises alerts, and reconciles the message status.
-7. **Contradiction guard:** an outage update that nobody has received yet is cancelled if the link is confirmed restored before it goes out (edge case 18). Cause corrections cancel the superseded unsent cause message (edge case 9).
+7. **Contradiction guard:** an outage update that nobody has received yet is cancelled if the link is confirmed restored before it goes out (edge case 18). If some copies have already gone out, the copies still waiting for a retry are stopped, so nobody reads "still down" after "restored". Cause corrections cancel the superseded unsent cause message (edge case 9).
 8. **Two-hour cycle:** each incident has its own `communication_schedules` row and its own job. Every outage message (initial, cause, technical, periodic) restarts the clock from that message (configurable for technical updates). The periodic job checks the schedule row's `next_due_at` matches its own payload, so stale or duplicate timers are harmless.
 
 "Accepted" is never reported as "delivered": SMTP only reaches *accepted*; delivered/bounced arrive via the bounce processor or the client API callback.

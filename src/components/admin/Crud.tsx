@@ -32,7 +32,7 @@ export function Crud<T extends Record<string, any>>({ resource, title, fields, c
       let v = edit.values[f.key];
       if (f.type === "number") v = v === "" || v == null ? (f.nullable ? null : undefined) : Number(v);
       if (f.type === "tags") v = typeof v === "string" ? v.split(",").map((x: string) => x.trim()).filter(Boolean) : v ?? [];
-      if ((f.type === "text" || f.type === "select" || f.type === "password" || f.type === "textarea") && v === "" && f.nullable) v = null;
+      if ((!f.type || f.type === "text" || f.type === "select" || f.type === "password" || f.type === "textarea") && v === "" && f.nullable) v = null;
       if (f.type === "password" && !v) continue;
       if (v !== undefined) body[f.key] = v;
     }

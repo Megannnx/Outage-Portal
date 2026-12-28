@@ -1,6 +1,6 @@
 "use client";
 import clsx from "clsx";
-import { useEffect, useRef, type ReactNode, type ButtonHTMLAttributes } from "react";
+import { useEffect, useRef, useState, type ReactNode, type ButtonHTMLAttributes } from "react";
 import { X } from "lucide-react";
 
 export function Button({ variant = "secondary", size = "md", className, ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "secondary" | "ghost" | "danger" | "success"; size?: "sm" | "md" | "lg" | "xl" }) {
@@ -98,6 +98,14 @@ export function Field({ label, hint, children, error }: { label: ReactNode; hint
 }
 export const inputCls = "w-full rounded-lg border border-line bg-background px-3 py-2 text-[14px] text-ink placeholder:text-ink-muted focus:border-ink-muted focus:outline-none";
 
+/** A comma-separated list. Keeps the text as typed (so a comma can be typed) and tidies it on leaving the field. */
+export function ListInput<T extends string | number>({ value, parse, onChange }: { value: T[]; parse: (items: string[]) => T[]; onChange: (v: T[]) => void }) {
+  const read = (t: string) => parse(t.split(",").map((x) => x.trim()).filter(Boolean));
+  const [text, setText] = useState(value.join(", "));
+  // Changed from outside (saved, reloaded): show the new list.
+  useEffect(() => { setText((t) => (JSON.stringify(read(t)) === JSON.stringify(value) ? t : value.join(", "))); }, [JSON.stringify(value)]); // eslint-disable-line react-hooks/exhaustive-deps
+  return <input className={inputCls} value={text} onChange={(e) => { setText(e.target.value); onChange(read(e.target.value)); }} onBlur={() => setText(value.join(", "))} />;
+}
 export function MessagePreview({ subject, body, label }: { subject?: string; body?: string; label?: ReactNode }) {
   return (
     <div className="rounded-lg border border-line bg-background">

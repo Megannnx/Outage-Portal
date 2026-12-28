@@ -65,7 +65,7 @@ export const clientApiAdapter: DeliveryAdapter = {
         }),
       });
     } catch (e) {
-      throw new DeliveryError(`Client API unreachable: ${(e as Error).message}`, true, "network");
+      throw new DeliveryError(`Client API unreachable: ${(e as Error).message}`, true, "network", true);
     } finally {
       clearTimeout(timer);
     }
@@ -75,7 +75,8 @@ export const clientApiAdapter: DeliveryAdapter = {
       try { const j = JSON.parse(body); id = j.id ?? j.message_id ?? j.messageId; } catch { /* non-JSON ok */ }
       return { status: "accepted", providerMessageId: id ?? `client-api:${msg.deliveryId}` };
     }
-    const transient = res.status >= 500 || res.status === 408 || res.status === 429;
-    throw new DeliveryError(`Client API ${res.status}: ${body.slice(0, 300)}`, transient, `http_${res.status}`);
+    const loginRefused = res.status === 401 || res.status === 403;
+    const transient = loginRefused || res.status >= 500 || res.status === 408 || res.status === 429;
+    throw new DeliveryError(`Client API ${res.status}: ${body.slice(0, 300)}`, transient, `http_${res.status}`, loginRefused);
   },
 };

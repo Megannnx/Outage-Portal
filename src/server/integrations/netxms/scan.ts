@@ -22,6 +22,7 @@ import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import type { DB } from "../../db/client";
 import { netxmsObjects, netxmsScans, siteMonitoringIdentifiers, sites } from "../../db/schema";
 import { audit, SYSTEM, type Actor } from "../../audit/audit";
+import { assertNoOpenOutage } from "../../incidents/open-outage";
 import { getSettings, updateSettings } from "../../domain/settings";
 import { clock } from "../../lib/clock";
 import { healthError, healthOk } from "../../lib/alerts";
@@ -267,8 +268,11 @@ async function applyMatch(db: DB, actor: Actor, p: Match) {
     }
     const [elsewhere] = await tx.select().from(siteMonitoringIdentifiers).where(and(eq(siteMonitoringIdentifiers.source, "netxms"), eq(siteMonitoringIdentifiers.matchType, "object_id"), eq(siteMonitoringIdentifiers.value, String(p.srId)), ne(siteMonitoringIdentifiers.siteId, site.id)));
     if (elsewhere && !p.share) throw new AppError("conflict", `${p.srName} is already linked to another site — tick "shared router" if it serves both`);
-    const old = await tx.delete(siteMonitoringIdentifiers).where(and(eq(siteMonitoringIdentifiers.siteId, site.id), inArray(siteMonitoringIdentifiers.source, ["netxms", "any"]),
-      eq(siteMonitoringIdentifiers.matchType, "object_id"), eq(siteMonitoringIdentifiers.critical, true), ne(siteMonitoringIdentifiers.value, String(p.srId)))).returning();
+    const replaced = and(eq(siteMonitoringIdentifiers.siteId, site.id), inArray(siteMonitoringIdentifiers.source, ["netxms", "any"]),
+      eq(siteMonitoringIdentifiers.matchType, "object_id"), eq(siteMonitoringIdentifiers.critical, true), ne(siteMonitoringIdentifiers.value, String(p.srId)));
+    if ((await tx.select({ id: siteMonitoringIdentifiers.id }).from(siteMonitoringIdentifiers).where(replaced)).length)
+      await assertNoOpenOutage(tx, site.id, "replacing its main router");
+    const old = await tx.delete(siteMonitoringIdentifiers).where(replaced).returning();
     await tx.insert(siteMonitoringIdentifiers).values({ siteId: site.id, source: "netxms", matchType: "object_id", value: String(p.srId), critical: true, label: `${p.srName} (main router)` }).onConflictDoNothing();
     await audit(tx, actor, "site.netxms_linked", "site", site.id, old.length ? { replaced: old.map((o) => o.label || o.value) } : null, { objectId: p.srId, device: p.srName, how: `SR in NetXMS container "${p.container}"${elsewhere ? " (shared with another site)" : ""}` });
   });

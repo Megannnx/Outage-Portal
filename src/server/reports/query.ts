@@ -1,5 +1,5 @@
 import { TZDate } from "@date-fns/tz";
-import { DISPLAY_TZ } from "../lib/time";
+import { DISPLAY_TZ, inTz } from "../lib/time";
 import type { ReportFilters } from "./metrics";
 
 /** ?month=2026-11  or  ?from=2026-11-01&to=2026-11-30 (inclusive, SAST) + optional filters. */
@@ -29,7 +29,17 @@ export function parseReportQuery(u: URL) {
     estate: p.get("estate") || undefined, siteId: p.get("siteId") || undefined, providerId: p.get("providerId") || undefined,
     causeKey: p.get("causeKey") || undefined, team: p.get("team") || undefined, status: p.get("status") || undefined,
   };
-  const span = to.getTime() - from.getTime();
-  const prevFilters: ReportFilters = { ...filters, from: new Date(from.getTime() - span), to: from };
-  return { filters, prevFilters, label };
+  return { filters, prevFilters: { ...filters, from: previousStart(from, to), to: from }, label };
+}
+
+/**
+ * Start of the period before this one. Whole calendar months are compared with the same number of
+ * calendar months before them (December with November, not with the 31 days before it).
+ */
+function previousStart(from: Date, to: Date): Date {
+  const a = inTz(from), b = inTz(to);
+  const monthStart = (d: Date) => new TZDate(d.getFullYear(), d.getMonth(), 1, 0, 0, 0, DISPLAY_TZ).getTime() === d.getTime();
+  const months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth();
+  if (months > 0 && monthStart(a) && monthStart(b)) return new Date(new TZDate(a.getFullYear(), a.getMonth() - months, 1, 0, 0, 0, DISPLAY_TZ).getTime());
+  return new Date(from.getTime() - (to.getTime() - from.getTime()));
 }

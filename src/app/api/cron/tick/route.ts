@@ -7,7 +7,7 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/server/db/client";
 import { runDueJobs, withSweepLock } from "@/server/scheduler/runner";
-import { runEscalationSweep, runHealthSweep } from "@/server/escalations/engine";
+import { runSweep } from "@/server/scheduler/sweep";
 import { healthOk } from "@/server/lib/alerts";
 import { getSecret } from "@/server/lib/secrets";
 import { safeEqual } from "@/server/lib/crypto";
@@ -29,7 +29,7 @@ async function tick(req: Request) {
       jobs += n;
       if (!n) break;
     }
-    const swept = await withSweepLock(db, async () => { await runEscalationSweep(db); await runHealthSweep(db); return true; });
+    const swept = await withSweepLock(db, async () => { await runSweep(db); return true; });
     await healthOk(db, "worker", "Scheduler (Supabase cron → tick)", { deliveryMode: deliveryMode(), lastJobs: jobs });
     return NextResponse.json({ ok: true, jobs, swept: !!swept, ms: Date.now() - started });
   } catch (e) { return errorResponse(e); }
