@@ -8,7 +8,8 @@ import { setup, run, advance, setTime, incidentFor, s, type World } from "./help
 import { NetxmsClient, setNetxmsClientForTests, assertPlainFilter } from "@/server/integrations/netxms/client";
 import { pollNetxmsAlarms } from "@/server/integrations/netxms/alarms";
 import { applyCodeProposals, matchSiteToContainer, runNetxmsScan, siteKey, srAbbreviation } from "@/server/integrations/netxms/scan";
-import { maybeScheduleDailyReport, requestPortReport, portReportCsv, type PortRow } from "@/server/integrations/netxms/port-report";
+import { maybeScheduleDailyReport, requestPortReport, portReportCsv, runPortReport, type PortRow } from "@/server/integrations/netxms/port-report";
+import { deviceHeading, groupReport, reportText, sinceText } from "@/lib/port-report-text";
 import { getSettings, updateSettings } from "@/server/domain/settings";
 import { drain } from "@/server/scheduler/runner";
 
@@ -36,7 +37,10 @@ function fakeNetxms(init: Partial<Fake> = {}) {
     if (path === "/v1/alarms") { if (f.alarmsFail) throw new TypeError("fetch failed"); return json(200, f.alarms); }
     const al = /^\/v1\/alarms\/(\d+)$/.exec(path);
     if (al) return f.alarmDetails[Number(al[1])] ? json(200, f.alarmDetails[Number(al[1])]) : json(404, {});
-    if (path === "/v1/objects/query") return json(200, f.query(body.query));
+    if (path === "/v1/objects/query") {
+      const oper = /operState == (\d)/.exec(body.query)?.[1]; // like NetXMS: only rows in the state asked for
+      return json(200, f.query(body.query).filter((r) => !oper || r.fields?.operState === undefined || r.fields.operState === oper));
+    }
     const m = /^\/v1\/objects\/(\d+)$/.exec(path);
     if (m) {
       const id = Number(m[1]);
@@ -248,10 +252,10 @@ describe("Daily Managed Networks port report", () => {
         9001: { id: 9001, class: "interface", name: "Port4", ifAlias: "U604", description: "Ethernet Port on unit 1, port 4", speed: 1000000000, parents: [8001] },
         9002: { id: 9002, class: "interface", name: "sfp11", parents: [8002] },
         9003: { id: 9003, class: "interface", name: "Port7", ifAlias: "U607", parents: [8001] },
-        8001: { id: 8001, class: "node", name: "IOC L2ACS31", primaryIp: "10.72.28.31", parents: [1833, 501] },
-        8002: { id: 8002, class: "node", name: "FMAS SW", parents: [600] },
-        501: { id: 501, class: "container", name: "Illovo Central", parents: [500] },
-        500: { id: 500, class: "container", name: "Managed Networks (3rd Party Monitoring)", parents: [2] },
+        8001: { id: 8001, class: "node", name: "IOC L2ACS31", primaryIp: "10.72.28.31", parents: [1833, 501], children: [9001, 9003], downSince: null },
+        8002: { id: 8002, class: "node", name: "FMAS SW", parents: [600], children: [9002] },
+        501: { id: 501, class: "container", name: "Illovo Central", parents: [500], children: [8001] },
+        500: { id: 500, class: "container", name: "Managed Networks (3rd Party Monitoring)", parents: [2], children: [501] },
         600: { id: 600, class: "container", name: "FMAS", parents: [2] },
         2: { id: 2, class: "serviceroot", name: "Infrastructure Services", parents: [] },
       },
@@ -292,6 +296,72 @@ describe("Daily Managed Networks port report", () => {
     expect((await w.db.select().from(s.netxmsPortStates)).map((p) => p.interfaceId)).toEqual([9001]);
   });
 
+  it("lists switches NetXMS cannot reach, with their ports, and leaves out unmanaged switches", async () => {
+    const { f, client } = world();
+    const st = (expectedState: string, operState: string, status = "5") => ({ expectedState, operState, adminState: operState === "0" ? "0" : "1", status });
+    f.query = (q) => q.includes("operState == 0") // ports NetXMS cannot read
+      ? [row(9301, "interface", "Port10", st("0", "0")), row(9302, "interface", "Port2", st("0", "0")), row(9311, "interface", "unknown", st("0", "0")), row(9321, "interface", "Port1", st("0", "0")), row(9331, "interface", "Port9", st("0", "0"))]
+      : q.includes("expectedState == 0") ? [row(9303, "interface", "VLAN72", st("0", "2", "4")), row(9332, "interface", "Port3", st("0", "2", "4"))] : [];
+    Object.assign(f.objects, {
+      500: { ...f.objects[500], children: [501] },
+      501: { ...f.objects[501], children: [8301, 700] },
+      700: { id: 700, class: "container", name: "Kiosks", parents: [501], children: [8311, 8321, 8331, 8341] }, // switches in a sub-container count too
+      8301: { id: 8301, class: "node", name: "MTB L2ACS62 - Tent 1", alias: "ECS2100-10P", status: 4, parents: [501], children: [9301, 9302, 9303], downSince: "2026-11-05T13:34:00Z" },
+      8311: { id: 8311, class: "node", name: "MTB L2ACS154", alias: "Ubiquiti P2P", status: 4, parents: [700], children: [9311], downSince: "2026-11-16T03:00:00Z" },
+      8321: { id: 8321, class: "node", name: "HOU L2ACS100", alias: "HSA Guardhouse", status: 3, parents: [700], children: [9321], downSince: null },
+      8331: { id: 8331, class: "node", name: "AE OLD", status: 6, parents: [700], children: [9331, 9332], downSince: "2024-09-12T05:25:00Z" },
+      8341: { id: 8341, class: "node", name: "SD_Sec_L2ACS94", alias: "Kiosk4/5", status: 0, parents: [700], children: [], downSince: "2025-02-05T11:00:00Z" }, // no port expected up
+      9303: { id: 9303, class: "interface", name: "VLAN72", parents: [8301] },
+    });
+    setNetxmsClientForTests(client);
+    await updateSettings(w.db, { netxmsManagedNetworksId: 500 }, null);
+    await requestPortReport(w.db);
+    await drain(w.db);
+    const [rep] = await w.db.select().from(s.netxmsPortReports);
+    expect(rep.error).toBeNull();
+    const rows = rep.rows as PortRow[];
+    expect(rep.summary).toMatchObject({ problemPorts: 1, devicesUnreachable: 3, unknownPorts: 3, devicesChecked: 5, sitesInContainer: 1 });
+    expect(reportText(groupReport(rows), (iso) => iso.slice(0, 10))).toBe([
+      "Illovo Central",
+      "HOU L2ACS100 (HSA Guardhouse)",
+      "Port1 UNKNOWN (Exp UP)",
+      "MTB L2ACS62 (Tent 1)",
+      "SWITCH NOT REACHABLE since 2026-11-05",
+      "VLAN72 DOWN (Exp UP)",
+      "Port status unknown (Exp UP): Port2, Port10",
+      "MTB L2ACS154",
+      "SWITCH NOT REACHABLE since 2026-11-16",
+      "SD_Sec_L2ACS94 (Kiosk4/5)",
+      "SWITCH NOT REACHABLE since 2025-02-05",
+    ].join("\n"));
+    expect(rows.filter((r) => r.problem === "device_unreachable").map((r) => r.newToday)).toEqual([false, true, false]);
+    // Unknown ports of a dead switch are not asked for one by one.
+    expect(f.calls.some((c) => c.path === "/v1/objects/9301")).toBe(false);
+    for (const c of f.calls.filter((x) => x.path === "/v1/objects/query")) expect(() => assertPlainFilter(c.body.query)).not.toThrow();
+  });
+
+  it("dates always show the year, in South African time", () => {
+    expect(sinceText("2024-08-31T17:39:00Z")).toBe("31 Aug 2024 19:39");
+    expect(sinceText("2026-12-31T22:05:00Z")).toBe("01 Jan 2027 00:05");
+  });
+
+  it("fails instead of looking clean when NetXMS lists no switches", async () => {
+    const { f, client } = world();
+    f.objects[500] = { ...f.objects[500], children: [] };
+    await updateSettings(w.db, { netxmsManagedNetworksId: 500 }, null);
+    const [r] = await w.db.insert(s.netxmsPortReports).values({ reportDate: "2026-11-16", trigger: "manual" }).returning();
+    await expect(runPortReport(w.db, client, r.id)).rejects.toThrow(/listed no switches/);
+    expect((await w.db.select().from(s.netxmsPortReports))[0].status).toBe("failed");
+  });
+
+  it("shows a switch's location the way the NOC writes it, never its model number", () => {
+    expect(deviceHeading("HOU L2ACS52 H12 CoreB", "ES3528M-POE")).toBe("HOU L2ACS52 (H12 CoreB)");
+    expect(deviceHeading("AE PTA - L2ACS131 - Server Room", "CRS328-24P-4S+")).toBe("AE PTA - L2ACS131 (Server Room)");
+    expect(deviceHeading("SD_Sec_L2ACS37", "Kiosk7")).toBe("SD_Sec_L2ACS37 (Kiosk7)");
+    for (const model of ["Mikrotik CRS328-4C-20S-4S+", "GPEN21", "RB-WAP-LTE", "HAP AC2", "BaseBox 5", "NetMetal 5", "Ubiquity ", "SMC6128PL2", ""])
+      expect(deviceHeading("FRW-SEC L2ACS21", model)).toBe("FRW-SEC L2ACS21");
+  });
+
   it("leaves out the sites that are never reported (FSN Networks, GAIA Fibonacci)", async () => {
     const { f, client } = world();
     const base = f.query;
@@ -301,10 +371,11 @@ describe("Daily Managed Networks port report", () => {
     Object.assign(f.objects, {
       9101: { id: 9101, class: "interface", name: "ether3", parents: [8101] },
       9201: { id: 9201, class: "interface", name: "ether9", parents: [8201] },
-      8101: { id: 8101, class: "node", name: "FSN CORE", parents: [502] },
-      8201: { id: 8201, class: "node", name: "GAIA SW1", parents: [503] },
-      502: { id: 502, class: "container", name: "FSN Networks", parents: [500] },
-      503: { id: 503, class: "container", name: " gaia  fibonacci ", parents: [500] },
+      8101: { id: 8101, class: "node", name: "FSN CORE", parents: [502], children: [9101] },
+      8201: { id: 8201, class: "node", name: "GAIA SW1", parents: [503], children: [9201] },
+      502: { id: 502, class: "container", name: "FSN Networks", parents: [500], children: [8101] },
+      503: { id: 503, class: "container", name: " gaia  fibonacci ", parents: [500], children: [8201] },
+      500: { ...f.objects[500], children: [501, 502, 503] },
     });
     setNetxmsClientForTests(client);
     await updateSettings(w.db, { netxmsManagedNetworksId: 500 }, null);

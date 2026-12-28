@@ -3,6 +3,7 @@ import clsx from "clsx";
 import { useState } from "react";
 import { Truck } from "lucide-react";
 import { api, dateTime, duration, humanize, useNow } from "@/lib/client";
+import { dispatchMissing, isOpenDispatch } from "@/lib/dispatch";
 import type { Detail, Role } from "@/lib/types";
 import { Badge, Button, Card, ErrorNote, Field, Modal, inputCls } from "@/components/ui";
 
@@ -14,8 +15,8 @@ export function DispatchPanel({ d, role, onDone }: { d: Detail; role: Role; onDo
   const now = useNow(15000);
   const i = d.incident;
   const cause = d.causeOptions.find((c) => c.key === i.causeKey);
-  const active = d.dispatches.find((x) => !["cancelled", "completed"].includes(x.status));
-  const needs = cause?.requiresDispatch && !active && i.phase === "active";
+  const active = d.dispatches.find(isOpenDispatch);
+  const needs = cause?.requiresDispatch && dispatchMissing(d.dispatches) && i.phase === "active";
   const isOpen = ["validating", "active", "restoring"].includes(i.phase);
   if (!needs && !d.dispatches.length && !(isOpen && role !== "technical")) return null;
 
@@ -34,7 +35,7 @@ export function DispatchPanel({ d, role, onDone }: { d: Detail; role: Role; onDo
           <span className="text-[15px] font-extrabold uppercase tracking-wide">URGENT: Log a technician to investigate on site</span>
         </Button>
       )}
-      {!needs && !active && isOpen && role !== "technical" && <Button size="sm" onClick={() => { setOpen(true); setAckUrl(null); }}>Log technician dispatch</Button>}
+      {!needs && !active && isOpen && role !== "technical" && <Button size="sm" onClick={() => { setOpen(true); setAckUrl(null); }}>{d.dispatches.some((x) => x.status === "completed") ? "Log another technician" : "Log technician dispatch"}</Button>}
       <ul className="space-y-2">
         {d.dispatches.map((x) => {
           const waiting = ["requested", "sent"].includes(x.status);

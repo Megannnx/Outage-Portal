@@ -1,6 +1,7 @@
 "use client";
 import clsx from "clsx";
 import { useApi, useNow, duration, dateTime, humanize } from "@/lib/client";
+import { dispatchMissing, isOpenDispatch } from "@/lib/dispatch";
 import type { Detail, Role } from "@/lib/types";
 import { Badge, Card, StatusBadge } from "@/components/ui";
 import { CausePanel } from "./CausePanel";
@@ -124,12 +125,14 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: "re
 function RequiredAction({ d, role }: { d: Detail; role: Role }) {
   const i = d.incident;
   const cause = d.causeOptions.find((c) => c.key === i.causeKey);
-  const openDispatch = d.dispatches.find((x) => !["cancelled", "completed"].includes(x.status));
+  const openDispatch = d.dispatches.find(isOpenDispatch);
+  const doneDispatch = d.dispatches.find((x) => x.status === "completed");
   let msg: { text: string; tone: "urgent" | "normal" | "ok" } = { text: "No action needed — customer updates are automatic.", tone: "ok" };
   if (i.phase === "validating") msg = { text: "Validating. If the site is still down after the validation period, the first customer message goes out automatically. You can already confirm the cause.", tone: "normal" };
   else if (i.phase === "active" && !i.causeKey && role !== "technical") msg = { text: "Confirm the cause of this outage.", tone: "urgent" };
-  else if (cause?.requiresDispatch && !openDispatch && i.phase === "active") msg = { text: "URGENT: LOG A TECHNICIAN TO INVESTIGATE ON SITE", tone: "urgent" };
+  else if (cause?.requiresDispatch && dispatchMissing(d.dispatches) && i.phase === "active") msg = { text: "URGENT: LOG A TECHNICIAN TO INVESTIGATE ON SITE", tone: "urgent" };
   else if (openDispatch && ["requested", "sent"].includes(openDispatch.status)) msg = { text: `Dispatch ${openDispatch.reference} is waiting for a technician to acknowledge.`, tone: "normal" };
+  else if (cause?.requiresDispatch && doneDispatch && !openDispatch && i.phase === "active") msg = { text: `Dispatch ${doneDispatch.reference} is completed, but the site is still down. Log another technician only if someone must go back.`, tone: "normal" };
   else if (i.phase === "active" && i.technicalAssigned && role !== "service_desk") msg = { text: "Paste the provider's or technician's update as soon as you receive it.", tone: "normal" };
   else if (i.phase === "awaiting_rfo" && i.rfoStatus === "awaiting" && role !== "service_desk") msg = { text: "Link restored. Enter the verified RFO when the provider supplies it.", tone: "normal" };
   else if (i.phase === "restoring") msg = { text: "Link is back up. The portal is confirming it stays up before telling customers.", tone: "normal" };

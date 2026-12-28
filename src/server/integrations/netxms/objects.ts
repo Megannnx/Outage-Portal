@@ -16,7 +16,7 @@ export type CachedObject = typeof netxmsObjects.$inferSelect;
 const KEEP = [
   "id", "name", "alias", "class", "objectClass", "status", "primaryIp", "primaryIP", "ipAddress", "parents",
   "operState", "adminState", "expectedState", "ifAlias", "description", "speed", "index", "ifIndex", "macAddress", "type",
-  "peerNodeId", "peerInterfaceId", "comments",
+  "peerNodeId", "peerInterfaceId", "comments", "children", "downSince",
 ];
 
 const DAY = 24 * 3600_000;
@@ -51,10 +51,12 @@ function pick(o: Record<string, any>) {
   return out;
 }
 
-function parentsOf(o: Record<string, any>): number[] {
-  const p = o.parents ?? o.parentIds ?? o.parent ?? [];
+function idList(p: any): number[] {
   return (Array.isArray(p) ? p : [p]).map((x: any) => Number(typeof x === "object" && x ? x.id ?? x.objectId : x)).filter((n) => Number.isFinite(n) && n > 0);
 }
+function parentsOf(o: Record<string, any>): number[] { return idList(o.parents ?? o.parentIds ?? o.parent ?? []); }
+/** The objects directly below this one, as NetXMS last listed them. */
+export function childrenOf(o: CachedObject): number[] { return idList((o.details as Record<string, any>).children ?? []); }
 
 /**
  * One object with its parents. Uses the cache when it is younger than maxAgeMs.

@@ -10,7 +10,9 @@ import { parseReportQuery } from "@/server/reports/query";
 import { changePolicy } from "@/server/admin/policy";
 import { getSettings, updateSettings } from "@/server/domain/settings";
 import { deliverCommunication } from "@/server/comms/engine";
-import { submitTechnicalUpdate } from "@/server/incidents/actions";
+import { confirmCause, createDispatch, setDispatchStatus, submitTechnicalUpdate } from "@/server/incidents/actions";
+import { listIncidents } from "@/server/queries";
+import { dispatchMissing } from "@/lib/dispatch";
 import { closeStaleAlerts } from "@/server/escalations/stale-alerts";
 import { runEscalationSweep, runHealthSweep } from "@/server/escalations/engine";
 import { recoverStuckReports, runPortReport, type PortRow } from "@/server/integrations/netxms/port-report";
@@ -103,8 +105,8 @@ describe("policies", () => {
 describe("port report", () => {
   const client = {
     calls: 0,
-    query: async (q: string) => q.includes("expectedState == 0") ? [{ object: { id: 9001, guid: "", class: "interface", name: "Port4", alias: "", category: 0, timestamp: 0, status: 0 }, fields: { expectedState: "0", operState: "2", adminState: "1", status: "4" } }] : [],
-    object: async () => { throw new Error("not needed"); },
+    query: async (q: string) => q.includes("expectedState == 0") && q.includes("operState == 2") ? [{ object: { id: 9001, guid: "", class: "interface", name: "Port4", alias: "", category: 0, timestamp: 0, status: 0 }, fields: { expectedState: "0", operState: "2", adminState: "1", status: "4" } }] : [],
+    object: async (id: number) => ({ 500: { id, class: "container", name: "Managed Networks", parents: [2], children: [501] }, 501: { id, class: "container", name: "Illovo Central", parents: [500], children: [8001] }, 8001: { id, class: "node", name: "IOC L2ACS31", parents: [501], children: [9001] } })[id],
   } as unknown as NetxmsClient;
   const day = async () => (await w.db.select().from(s.netxmsPortReports)).sort((a, b) => a.reportDate.localeCompare(b.reportDate)).at(-1)!;
 
@@ -112,8 +114,7 @@ describe("port report", () => {
     await updateSettings(w.db, { netxmsManagedNetworksId: 500 }, null);
     const fresh = { detailsAt: new Date("2026-11-20T00:00:00Z"), details: {} };
     await w.db.insert(s.netxmsObjects).values([
-      { id: 500, class: "container", name: "Managed Networks", parentIds: [2], ...fresh }, { id: 501, class: "container", name: "Illovo Central", parentIds: [500], ...fresh },
-      { id: 8001, class: "node", name: "IOC L2ACS31", parentIds: [501], ...fresh }, { id: 9001, class: "interface", name: "Port4", parentIds: [8001], ...fresh },
+      { id: 9001, class: "interface", name: "Port4", parentIds: [8001], ...fresh },
     ] as any);
     setTime(new Date("2026-11-17T05:00:40Z"));
     const [a] = await w.db.insert(s.netxmsPortReports).values({ reportDate: "2026-11-17", trigger: "schedule" }).returning();
@@ -260,6 +261,38 @@ describe("alerts whose cause is gone", () => {
     advance(6);
     await runHealthSweep(w.db);
     expect(await isOpen("wave_not_collecting")).toBe(true);
+  });
+});
+
+describe("a completed dispatch while the site is still down", () => {
+  it("counts as done everywhere; a cancelled one does not, and another can be logged", async () => {
+    await down(w.db, "1001"); await run(w.db, 4);
+    const inc = await incidentFor(w.db, w.dwv.id);
+    await confirmCause(w.db, w.desk, { incidentId: inc.id, causeKey: "power_server_room" });
+    const state = async () => {
+      await runEscalationSweep(w.db);
+      const ds = await w.db.select().from(s.technicianDispatches).where(eq(s.technicianDispatches.incidentId, inc.id));
+      const item = (await listIncidents(w.db, "service_desk")).find((x) => x.id === inc.id)!;
+      const chased = (await w.db.select().from(s.escalations).where(and(eq(s.escalations.trigger, "dispatch_not_created"), isNull(s.escalations.resolvedAt)))).length > 0;
+      return { status: item.status, screen: dispatchMissing(ds), list: item.actions.some((a) => a.label === "LOG URGENT TECHNICIAN"), chased };
+    };
+    const asked = { status: "technician_required", screen: true, list: true, chased: true };
+    advance(6);
+    expect(await state()).toEqual(asked);
+
+    const first = await createDispatch(w.db, w.desk, { incidentId: inc.id });
+    await setDispatchStatus(w.db, w.desk, { dispatchId: first.dispatch.id, status: "cancelled" });
+    expect(await state()).toEqual(asked);
+
+    const second = await createDispatch(w.db, w.desk, { incidentId: inc.id });
+    await setDispatchStatus(w.db, w.desk, { dispatchId: second.dispatch.id, status: "on_site" });
+    expect((await state()).status).toBe("technician_investigating");
+    await setDispatchStatus(w.db, w.desk, { dispatchId: second.dispatch.id, status: "completed" });
+    advance(30);
+    expect(await state()).toEqual({ status: "under_investigation", screen: false, list: false, chased: false });
+
+    await createDispatch(w.db, w.desk, { incidentId: inc.id }); // someone must go back
+    expect(await state()).toEqual({ status: "technician_required", screen: false, list: false, chased: false });
   });
 });
 

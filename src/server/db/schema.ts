@@ -652,7 +652,7 @@ export const netxmsScans = pgTable("netxms_scans", {
 export const netxmsPortStates = pgTable("netxms_port_states", {
   interfaceId: integer("interface_id").primaryKey(),
   nodeId: integer("node_id"),
-  problem: text("problem").notNull(), // expected_up_is_down | expected_down_is_up
+  problem: text("problem").notNull(), // expected_up_is_down | expected_down_is_up | expected_up_unknown
   firstSeenAt: ts("first_seen_at").notNull(),
   lastSeenAt: ts("last_seen_at").notNull(),
 });

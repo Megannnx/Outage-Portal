@@ -70,7 +70,7 @@ Add identifiers with that `source` (or "Any" for name matches).
 
 ## Technician dispatch / ticketing
 
-The portal creates an internal **URGENT** work order with all required fields, emails the site's technical team mailbox and Technical users, and includes a one-tap acknowledgement link (`/dispatch/<token>`, no login, capability token stored only as a hash). It tracks *logged → team notified → acknowledged → on site → completed* and escalates if not acknowledged. If a dispatch is also logged in another system, its number can be recorded on the dispatch. Automatic ticket creation in an external system needs that system's API — not implemented.
+The portal creates an internal **URGENT** work order with all required fields, emails the site's technical team mailbox and Technical users, and includes a one-tap acknowledgement link (`/dispatch/<token>`, no login, capability token stored only as a hash). It tracks *logged → team notified → acknowledged → on site → completed* and escalates if not acknowledged. A completed dispatch counts as done, even while the site is still down: nobody is chased for another technician, but one can be logged. After a cancelled dispatch the portal asks for a new one. If a dispatch is also logged in another system, its number can be recorded on the dispatch. Automatic ticket creation in an external system needs that system's API — not implemented.
 
 
 ## Residents: Wave

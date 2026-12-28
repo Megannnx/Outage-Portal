@@ -18,6 +18,7 @@ import { raiseAlert, resolveAlert } from "../lib/alerts";
 import { addTimeline } from "../incidents/timeline";
 import type { TechState } from "../domain/catalog";
 import { residentTransport } from "../integrations/wave";
+import { dispatchMissing } from "../../lib/dispatch";
 
 export const TRIGGERS = {
   cause_overdue: "Service Desk has not confirmed the cause",
@@ -53,8 +54,8 @@ async function conditions(tx: Tx, trigger: Trigger, now: Date): Promise<Conditio
         if (!ongoing || !i.causeKey || !i.causeConfirmedAt) break;
         const [c] = await tx.select().from(causeOptions).where(eq(causeOptions.key, i.causeKey));
         if (!c?.requiresDispatch) break;
-        const ds = await tx.select().from(technicianDispatches).where(and(eq(technicianDispatches.incidentId, i.id), sql`${technicianDispatches.status} <> 'cancelled'`));
-        if (!ds.length) out.push({ hold, incidentId: i.id, subjectRef: i.causeConfirmedAt.toISOString(), since: i.causeConfirmedAt, message: `${base}: ${c.label} — URGENT technician dispatch not yet logged`, team: site.technicalTeam });
+        const ds = await tx.select().from(technicianDispatches).where(eq(technicianDispatches.incidentId, i.id));
+        if (dispatchMissing(ds)) out.push({ hold, incidentId: i.id, subjectRef: i.causeConfirmedAt.toISOString(), since: i.causeConfirmedAt, message: `${base}: ${c.label} — URGENT technician dispatch not yet logged`, team: site.technicalTeam });
         break;
       }
       case "dispatch_unacknowledged": {

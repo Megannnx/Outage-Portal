@@ -1,7 +1,8 @@
-import { and, eq, ne } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { Tx } from "../db/client";
 import { causeOptions, incidentTransitions, incidents, technicianDispatches } from "../db/schema";
 import { clock } from "../lib/clock";
+import { dispatchMissing, isOpenDispatch } from "../../lib/dispatch";
 
 type Incident = typeof incidents.$inferSelect;
 type Phase = Incident["phase"];
@@ -44,9 +45,10 @@ export async function deriveStatus(db: Tx, inc: Pick<Incident, "id" | "phase" | 
   const [cause] = await db.select().from(causeOptions).where(eq(causeOptions.key, inc.causeKey));
   if (cause?.requiresDispatch) {
     const ds = await db.select().from(technicianDispatches)
-      .where(and(eq(technicianDispatches.incidentId, inc.id), ne(technicianDispatches.status, "cancelled")));
+      .where(eq(technicianDispatches.incidentId, inc.id));
     if (ds.some((d) => ["acknowledged", "on_site"].includes(d.status))) return "technician_investigating";
-    return "technician_required";
+    if (dispatchMissing(ds) || ds.some(isOpenDispatch)) return "technician_required";
+    return "under_investigation"; // the technician is done and the site is still down
   }
   if (cause?.category === "power_area") return "power_area";
   const ts = (inc.techState ?? {}) as { technicians?: string };

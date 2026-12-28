@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { api, dateTime, useApi } from "@/lib/client";
 import { Badge, Button, Card, Empty, ErrorNote } from "@/components/ui";
+import { groupReport, portLine, reportText, sinceText, unreachableLine, unreadableLine, type ReportRow } from "@/lib/port-report-text";
 
 /** Rough name similarity so the most likely NetXMS container is listed first. */
 function similarity(a: string, b: string) {
@@ -61,7 +62,53 @@ function Proposals({ items, act }: { items: Proposal[]; act: (body: Record<strin
   );
 }
 
-type Row = { siteId: number; site: string; device: string; deviceIp: string; interfaceId: number; port: string; alias: string; description: string; speed: string; expected: string; actual: string; admin: string; problemLabel: string; since: string; newToday: boolean };
+type Row = ReportRow;
+
+/** Copies text; also works on plain HTTP, where the browser's clipboard API is not available. */
+async function copyText(text: string): Promise<boolean> {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch { /* use the fallback */ }
+  const t = document.createElement("textarea");
+  t.value = text; t.style.position = "fixed"; t.style.opacity = "0";
+  document.body.appendChild(t); t.select();
+  try { return document.execCommand("copy"); } catch { return false; } finally { t.remove(); }
+}
+
+/** The report in the layout the NOC uses: site, switch (location), then one line per port. */
+function PortReport({ rows }: { rows: Row[] }) {
+  const sites = groupReport(rows);
+  const [copied, setCopied] = useState<string | null>(null);
+  const copy = async (key: string, list: typeof sites) => setCopied((await copyText(reportText(list))) ? key : `failed:${key}`);
+  const label = (key: string, text: string) => copied === key ? "Copied" : copied === `failed:${key}` ? "Copy failed" : text;
+  return (
+    <div className="space-y-4">
+      <Button size="sm" onClick={() => copy("all", sites)}>{label("all", "Copy all sites")}</Button>
+      {sites.map((s) => (
+        <section key={s.siteId} className="rounded-lg border border-line p-3">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <h3 className="text-[14px] font-bold">{s.site}</h3>
+            <span className="text-2xs text-ink-muted">{s.devices.length} switch(es)</span>
+            <Button size="sm" variant="ghost" onClick={() => copy(String(s.siteId), [s])}>{label(String(s.siteId), "Copy this site")}</Button>
+          </div>
+          <div className="grid gap-x-6 gap-y-3 md:grid-cols-2">
+            {s.devices.map((d) => (
+              <div key={d.deviceId} className="text-[12.5px]">
+                <div className="font-semibold">{d.heading}</div>
+                {d.downSince && <div className="font-semibold text-primary-bright">{unreachableLine(d)} {d.isNew && <Badge tone="amber">new</Badge>}</div>}
+                {d.ports.map((r) => (
+                  <div key={r.interfaceId}>
+                    <span className={r.actual === "Down" ? "text-primary-bright" : "text-warning"}>{portLine(r)}</span>
+                    <span className="text-2xs text-ink-muted"> {[r.alias, `since ${sinceText(r.since)}`].filter(Boolean).join(" · ")}</span> {r.newToday && <Badge tone="amber">new</Badge>}
+                  </div>
+                ))}
+                {d.unreadable.length > 0 && <div className="text-ink-secondary">{unreadableLine(d)}</div>}
+              </div>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
 
 export function Netxms() {
   const { data, reload, error } = useApi<any>("/api/admin/netxms", { live: true, interval: 15_000 });
@@ -154,29 +201,19 @@ export function Netxms() {
         {!latest ? <Empty>No report yet. It runs every day at {data.settings.reportTime}.</Empty> : (
           <div className="space-y-2">
             <div className="text-[13px] text-ink-secondary">
-              Generated {dateTime(latest.generatedAt)} · {latest.summary.problemPorts} port(s) on {latest.summary.devicesAffected} device(s) at {latest.summary.sitesAffected} of {latest.summary.sitesInContainer} site(s) · {latest.summary.newToday} new since yesterday · {latest.summary.interfacesChecked} wrong-state ports checked network-wide
+              Generated {dateTime(latest.generatedAt)} · {latest.summary.problemPorts} port(s) in the wrong state{latest.summary.devicesUnreachable != null && <> · <b>{latest.summary.devicesUnreachable} switch(es) not reachable</b></>} · {latest.summary.devicesAffected} device(s) at {latest.summary.sitesAffected} of {latest.summary.sitesInContainer} site(s) · {latest.summary.newToday} new since yesterday
+              {latest.summary.devicesChecked != null && <> · {latest.summary.devicesChecked} devices checked</>}
+              {latest.summary.devicesUnreadable > 0 && <span className="text-warning"> · {latest.summary.devicesUnreadable} object(s) the NetXMS user may not read are not in this report</span>}
             </div>
             {!rows.length ? <Empty>Every port at the Managed Networks sites is in its expected state.</Empty> : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-[12.5px]">
-                  <thead><tr className="text-left text-2xs uppercase text-ink-muted"><th className="py-1 pr-2">Site</th><th className="pr-2">Device</th><th className="pr-2">Port</th><th className="pr-2">Alias</th><th className="pr-2">Expected</th><th className="pr-2">Actual</th><th className="pr-2">Admin</th><th className="pr-2">Wrong since</th></tr></thead>
-                  <tbody>{rows.map((r) => (
-                    <tr key={r.interfaceId} className="border-t border-line align-top">
-                      <td className="py-1 pr-2">{r.site}</td><td className="pr-2">{r.device}<div className="text-2xs text-ink-muted">{r.deviceIp}</div></td>
-                      <td className="pr-2">{r.port}<div className="text-2xs text-ink-muted">{[r.description, r.speed].filter(Boolean).join(" · ")}</div></td>
-                      <td className="pr-2">{r.alias}</td><td className="pr-2">{r.expected}</td><td className="pr-2 font-semibold text-primary-bright">{r.actual}</td><td className="pr-2">{r.admin}</td>
-                      <td className="whitespace-nowrap pr-2">{dateTime(r.since)} {r.newToday && <Badge tone="amber">new</Badge>}</td>
-                    </tr>
-                  ))}</tbody>
-                </table>
-              </div>
+              <PortReport rows={rows} />
             )}
           </div>
         )}
         {data.reports.length > 0 && (
           <details className="mt-3"><summary className="cursor-pointer text-[13px] font-semibold">History</summary>
             <ul className="mt-1 space-y-0.5 text-[12.5px]">{data.reports.map((r: any) => (
-              <li key={r.id}><span className="font-mono">{r.reportDate}</span> · <Badge tone={r.status === "done" ? "green" : r.status === "failed" ? "red" : "amber"}>{r.status}</Badge> {r.status === "done" && <>{r.summary.problemPorts} port(s) · <a className="underline" href={`/api/admin/netxms/report?date=${r.reportDate}&format=csv`}>CSV</a></>}{r.error && <span className="text-primary-bright"> {r.error}</span>}</li>
+              <li key={r.id}><span className="font-mono">{r.reportDate}</span> · <Badge tone={r.status === "done" ? "green" : r.status === "failed" ? "red" : "amber"}>{r.status}</Badge> {r.status === "done" && <>{r.summary.problemPorts} port(s){r.summary.devicesUnreachable != null && ` · ${r.summary.devicesUnreachable} switch(es) not reachable`} · <a className="underline" href={`/api/admin/netxms/report?date=${r.reportDate}&format=csv`}>CSV</a></>}{r.error && <span className="text-primary-bright"> {r.error}</span>}</li>
             ))}</ul>
           </details>
         )}
